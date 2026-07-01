@@ -34,6 +34,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -2048,4 +2049,1653 @@ private:
 Command *CreateOverdrawSampleCommand()
 {
   return new OverdrawSampleCommand();
+}
+
+// ---------------------------------------------------------------------------
+// OverdrawDiscoverCommand
+//
+// Opens a capture headlessly, inspects textures/usages/actions, ranks color
+// render target candidates, and writes discover_report.json plus an
+// auto-generated overdraw.autodiscovered.config.json suitable for the
+// overdraw-sample command.
+// ---------------------------------------------------------------------------
+
+// Target class is used to filter out render targets that are plausible color
+// writes but are the wrong *kind* of color target for overdraw analysis:
+// swapchain presents, GUI/view composites, depth/stencil, shadowmaps, and
+// small post-process intermediates. By default only camera-color candidates
+// are accepted; pass --target-class any to disable filtering.
+enum class TargetClass
+{
+  Unknown,
+  CameraColor,        // e.g. _CameraColorAttachmentA_*
+  Swapchain,          // e.g. "Swapchain Image *"
+  GuiViewComposite,   // e.g. GUIViewHDRRT, GameView RT, *ViewRT
+  DepthStencil,       // depth/stencil formats or names
+  Shadowmap,          // *Shadowmap*
+  PostProcessIntermediate,    // *Bloom*, *Mip*, small intermediates
+};
+
+static const char *TargetClassName(TargetClass tc)
+{
+  switch(tc)
+  {
+    case TargetClass::CameraColor: return "camera_color";
+    case TargetClass::Swapchain: return "swapchain";
+    case TargetClass::GuiViewComposite: return "gui_view_composite";
+    case TargetClass::DepthStencil: return "depth_stencil";
+    case TargetClass::Shadowmap: return "shadowmap";
+    case TargetClass::PostProcessIntermediate: return "post_process_intermediate";
+    case TargetClass::Unknown:
+    default: return "unknown";
+  }
+}
+
+// Parse a --target-class argument value into a TargetClass. Returns
+// TargetClass::Unknown for "any" (meaning: do not filter).
+static TargetClass ParseTargetClass(const std::string &s)
+{
+  if(s == "any" || s == "all")
+    return TargetClass::Unknown;
+  if(s == "camera_color" || s == "camera-color")
+    return TargetClass::CameraColor;
+  if(s == "swapchain")
+    return TargetClass::Swapchain;
+  if(s == "gui_view_composite" || s == "gui-view-composite")
+    return TargetClass::GuiViewComposite;
+  if(s == "depth_stencil" || s == "depth-stencil")
+    return TargetClass::DepthStencil;
+  if(s == "shadowmap")
+    return TargetClass::Shadowmap;
+  if(s == "post_process_intermediate" || s == "post-process-intermediate")
+    return TargetClass::PostProcessIntermediate;
+  // Unrecognized -> default (camera_color) treated as unknown selector
+  return TargetClass::Unknown;
+}
+
+struct DiscoverCandidate
+{
+  ResourceId resourceId;
+  uint64_t resourceIdValue = 0;
+  std::string name;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::string format;
+  uint32_t msSamp = 1;
+  uint32_t firstColorEvent = 0;
+  uint32_t lastColorEvent = 0;
+  uint32_t colorUsageCount = 0;
+  uint32_t outputSlotUsageCount = 0;
+  TargetClass targetClass = TargetClass::Unknown;
+  int score = 0;
+  std::vector<std::string> scoreReasons;
+};
+
+static TargetClass ClassifyTarget(const DiscoverCandidate &c)
+{
+  const std::string &n = c.name;
+  const std::string &f = c.format;
+
+  // Depth/stencil by format
+  if(f.find("D32") != std::string::npos || f.find("D24") != std::string::npos ||
+     f.find("D16") != std::string::npos || f.find("DEPTH") != std::string::npos ||
+     f.find("Depth") != std::string::npos || f.find("S8") != std::string::npos)
+    return TargetClass::DepthStencil;
+
+  // Depth by name
+  if(n.find("Depth") != std::string::npos || n.find("depth") != std::string::npos)
+    return TargetClass::DepthStencil;
+
+  // Shadowmap by name
+  if(n.find("Shadowmap") != std::string::npos || n.find("shadowmap") != std::string::npos)
+    return TargetClass::Shadowmap;
+
+  // Swapchain presents
+  if(n.find("Swapchain") != std::string::npos || n.find("swapchain") != std::string::npos ||
+     n.find("BackBuffer") != std::string::npos || n.find("Backbuffer") != std::string::npos)
+    return TargetClass::Swapchain;
+
+  // GUI / view composites. These are final-composite HDR/LDR RTs that a
+  // camera overdraw analysis should NOT pick by default.
+  if(n.find("GUIView") != std::string::npos || n.find("GameView") != std::string::npos ||
+     n.find("UIView") != std::string::npos || n.find("OverlayRT") != std::string::npos ||
+     n.find("CompositeRT") != std::string::npos)
+    return TargetClass::GuiViewComposite;
+
+  // Camera color attachments (URP/HDRP naming convention)
+  if(n.find("CameraColorAttachment") != std::string::npos ||
+     n.find("CameraColor") != std::string::npos)
+    return TargetClass::CameraColor;
+
+  // Post-process intermediates (bloom mips, blit temporaries, etc.)
+  if(n.find("Bloom") != std::string::npos || n.find("Mip") != std::string::npos ||
+     n.find("PostProcess") != std::string::npos || n.find("TemporalRT") != std::string::npos)
+    return TargetClass::PostProcessIntermediate;
+
+  // Small intermediates (< 720p in either dim) that we cannot classify fall
+  // into the post-process intermediate bucket so they are filtered out by
+  // default.
+  if((uint64_t)c.width < 1280ull || (uint64_t)c.height < 720ull)
+    return TargetClass::PostProcessIntermediate;
+
+  return TargetClass::Unknown;
+}
+
+struct DiscoverExcludeRange
+{
+  uint32_t start = 0;
+  uint32_t end = 0;
+};
+
+static void FlattenActions(const rdcarray<ActionDescription> &actions,
+                           std::vector<const ActionDescription *> &out)
+{
+  for(const ActionDescription &action : actions)
+  {
+    if(action.eventId != 0 && !action.IsFakeMarker())
+      out.push_back(&action);
+    if(!action.children.empty())
+      FlattenActions(action.children, out);
+  }
+}
+
+static bool IsColorWriteUsage(ResourceUsage usage)
+{
+  return usage == ResourceUsage::ColorTarget || usage == ResourceUsage::ResolveDst ||
+         usage == ResourceUsage::CopyDst || usage == ResourceUsage::Clear;
+}
+
+static bool IsBridgeSourceUsage(ResourceUsage usage)
+{
+  uint32_t value = (uint32_t)usage;
+  if(usage == ResourceUsage::InputTarget || usage == ResourceUsage::ResolveSrc ||
+     usage == ResourceUsage::CopySrc)
+    return true;
+  if(value >= (uint32_t)ResourceUsage::VS_Resource &&
+     value <= (uint32_t)ResourceUsage::All_Resource)
+    return true;
+  return false;
+}
+
+static uint32_t CountOutputSlotUses(ResourceId id,
+                                    const std::vector<const ActionDescription *> &actions)
+{
+  if(id == ResourceId::Null())
+    return 0;
+  uint32_t count = 0;
+  for(const ActionDescription *action : actions)
+  {
+    // outputs is a rdcfixedarray<ResourceId, 8>; unused slots are null ResourceId.
+    for(size_t i = 0; i < action->outputs.size(); i++)
+    {
+      if(action->outputs[i] == id)
+        count++;
+    }
+  }
+  return count;
+}
+
+static void ScoreCandidate(DiscoverCandidate &c, const std::string &nameHint,
+                           const std::string &formatHint, uint32_t widthHint,
+                           uint32_t heightHint, bool preferFinalColorTarget)
+{
+  c.score = 0;
+  c.score += (int)c.colorUsageCount;
+  c.scoreReasons.push_back("color target usage count=" + std::to_string(c.colorUsageCount));
+
+  if(c.outputSlotUsageCount > 0)
+  {
+    c.score += (int)c.outputSlotUsageCount * 2;
+    c.scoreReasons.push_back("action output slot usage count=" +
+                             std::to_string(c.outputSlotUsageCount));
+  }
+
+  uint64_t pixels = (uint64_t)c.width * (uint64_t)c.height;
+  if(pixels >= 1280ull * 720ull)
+  {
+    c.score += 20;
+    c.scoreReasons.push_back("large render target=" + std::to_string(c.width) + "x" +
+                             std::to_string(c.height));
+  }
+
+  // MSAA render targets are usually pre-resolve intermediates, not the final
+  // color target a camera overdraw analysis wants. Penalize them so the
+  // non-MSAA resolved target wins when both are camera-color.
+  if(c.msSamp > 1 || c.name.find("MSAA") != std::string::npos)
+  {
+    c.score -= 60;
+    c.scoreReasons.push_back("msaa penalty (msSamp=" + std::to_string(c.msSamp) + ")");
+  }
+
+  // Class bonus: camera-color targets are the intended default target class.
+  // Penalize post-process intermediates so small bloom mips do not win.
+  if(c.targetClass == TargetClass::CameraColor)
+  {
+    c.score += 40;
+    c.scoreReasons.push_back(std::string("target class bonus=") + TargetClassName(c.targetClass));
+  }
+  else if(c.targetClass == TargetClass::PostProcessIntermediate)
+  {
+    c.score -= 30;
+    c.scoreReasons.push_back(std::string("target class penalty=") +
+                             TargetClassName(c.targetClass));
+  }
+
+  if(!nameHint.empty() && c.name.find(nameHint) != std::string::npos)
+  {
+    c.score += 50;
+    c.scoreReasons.push_back("name contains hint=" + nameHint);
+  }
+
+  if(!formatHint.empty() && c.format.find(formatHint) != std::string::npos)
+  {
+    c.score += 30;
+    c.scoreReasons.push_back("format contains hint=" + formatHint);
+  }
+
+  if(widthHint != 0 && heightHint != 0 && c.width == widthHint && c.height == heightHint)
+  {
+    c.score += 50;
+    c.scoreReasons.push_back("size matches hint=" + std::to_string(widthHint) + "x" +
+                             std::to_string(heightHint));
+  }
+
+  if(preferFinalColorTarget && c.lastColorEvent != 0)
+  {
+    c.score += (int)(c.lastColorEvent / 100);
+    c.scoreReasons.push_back("late color target event=" + std::to_string(c.lastColorEvent));
+  }
+}
+
+// Serialize one candidate as a JSON object body (without surrounding braces).
+static std::string CandidateToJson(const DiscoverCandidate &c)
+{
+  std::ostringstream oss;
+  oss << "    \"resource_id_observed\": \"" << c.resourceIdValue << "\",\n";
+  oss << "    \"texture_name\": \"" << JsonEscape(c.name) << "\",\n";
+  oss << "    \"target_class\": \"" << TargetClassName(c.targetClass) << "\",\n";
+  oss << "    \"size\": [" << c.width << ", " << c.height << "],\n";
+  oss << "    \"ms_samp\": " << c.msSamp << ",\n";
+  oss << "    \"format\": \"" << JsonEscape(c.format) << "\",\n";
+  oss << "    \"first_color_event\": " << c.firstColorEvent << ",\n";
+  oss << "    \"last_color_event\": " << c.lastColorEvent << ",\n";
+  oss << "    \"color_usage_count\": " << c.colorUsageCount << ",\n";
+  oss << "    \"output_slot_usage_count\": " << c.outputSlotUsageCount << ",\n";
+  oss << "    \"score\": " << c.score << ",\n";
+  oss << "    \"score_reasons\": [";
+  for(size_t i = 0; i < c.scoreReasons.size(); i++)
+  {
+    if(i > 0)
+      oss << ", ";
+    oss << "\"" << JsonEscape(c.scoreReasons[i]) << "\"";
+  }
+  oss << "]\n";
+  return oss.str();
+}
+
+struct OverdrawDiscoverCommand : public Command
+{
+private:
+  std::string capturePath;
+  std::string outputDir;
+  std::string gridStr;
+  std::string targetNameContains;
+  std::string targetFormatContains;
+  std::string targetWidthStr;
+  std::string targetHeightStr;
+  std::string targetClassStr;    // "camera_color" (default), "any", or another class
+  std::string excludeRangesStr;    // semicolon-separated "start,end;start,end"
+  bool preferFinalColorTarget = false;
+
+public:
+  OverdrawDiscoverCommand() : Command() {}
+
+  virtual void AddOptions(cmdline::parser &parser)
+  {
+    parser.add<std::string>("capture", 0, "Path to the .rdc capture file", true);
+    parser.add<std::string>("output-dir", 0, "Output directory for discovery files", true);
+    parser.add<std::string>("grid", 0,
+                            "Sample grid as WIDTHxHEIGHT or WIDTH,HEIGHT (e.g. 128x72)", false,
+                            "128x72");
+    parser.add<std::string>("target-name-contains", 0,
+                            "Optional target texture name hint", false);
+    parser.add<std::string>("target-format-contains", 0,
+                            "Optional target format hint", false);
+    parser.add<std::string>("target-width", 0, "Optional target texture width hint", false);
+    parser.add<std::string>("target-height", 0, "Optional target texture height hint", false);
+    parser.add<std::string>("target-class", 0,
+                            "Target class filter: camera_color (default), any, swapchain, "
+                            "gui_view_composite, depth_stencil, shadowmap, "
+                            "post_process_intermediate",
+                            false, "camera_color");
+    parser.add<std::string>("exclude-event-range", 0,
+                            "Optional excluded event range start,end; multiple ranges separated "
+                            "by ';' (e.g. 0,858;3048,3236)",
+                            false);
+    parser.add("prefer-final-color-target", 0,
+               "Prefer the latest color target candidate");
+    parser.stop_at_rest(true);
+  }
+
+  virtual const char *Description()
+  {
+    return "Discover an overdraw target and generate a config for overdraw-sample.";
+  }
+  virtual bool IsInternalOnly() { return false; }
+  virtual bool IsCaptureCommand() { return false; }
+  virtual bool HandlesUsageManually() { return false; }
+
+  virtual bool Parse(cmdline::parser &parser, GlobalEnvironment &)
+  {
+    capturePath = parser.get<std::string>("capture");
+    outputDir = parser.get<std::string>("output-dir");
+    gridStr = parser.get<std::string>("grid");
+    if(parser.exist("target-name-contains"))
+      targetNameContains = parser.get<std::string>("target-name-contains");
+    if(parser.exist("target-format-contains"))
+      targetFormatContains = parser.get<std::string>("target-format-contains");
+    if(parser.exist("target-width"))
+      targetWidthStr = parser.get<std::string>("target-width");
+    if(parser.exist("target-height"))
+      targetHeightStr = parser.get<std::string>("target-height");
+    if(parser.exist("target-class"))
+      targetClassStr = parser.get<std::string>("target-class");
+    else
+      targetClassStr = "camera_color";
+    if(parser.exist("exclude-event-range"))
+      excludeRangesStr = parser.get<std::string>("exclude-event-range");
+    preferFinalColorTarget = parser.exist("prefer-final-color-target");
+    return true;
+  }
+
+  virtual int Execute(const CaptureOptions &)
+  {
+    // Parse grid
+    uint32_t gridW = 128, gridH = 72;
+    if(!ParseGrid(gridStr, gridW, gridH))
+      return 1;
+    if(gridW == 0 || gridH == 0)
+    {
+      std::cerr << "Error: grid dimensions must be non-zero." << std::endl;
+      return 1;
+    }
+
+    // Parse hints
+    uint32_t widthHint = targetWidthStr.empty() ? 0 : (uint32_t)atoi(targetWidthStr.c_str());
+    uint32_t heightHint = targetHeightStr.empty() ? 0 : (uint32_t)atoi(targetHeightStr.c_str());
+
+    // Parse target class filter. "any"/"all" -> Unknown (no filtering). The
+    // default (camera_color) keeps only camera color attachments.
+    TargetClass requestedClass = ParseTargetClass(targetClassStr);
+
+    std::vector<DiscoverExcludeRange> excludeRanges;
+    if(!excludeRangesStr.empty())
+    {
+      if(!ParseExcludeRanges(excludeRangesStr, excludeRanges))
+        return 1;
+    }
+
+    if(capturePath.empty())
+    {
+      std::cerr << "Error: --capture is required." << std::endl;
+      return 1;
+    }
+    if(outputDir.empty())
+    {
+      std::cerr << "Error: --output-dir is required." << std::endl;
+      return 1;
+    }
+
+    // Create output directory (recursive)
+    {
+      std::string pathSoFar;
+      for(size_t i = 0; i < outputDir.size(); i++)
+      {
+        pathSoFar += outputDir[i];
+        if(outputDir[i] == '\\' || outputDir[i] == '/')
+          CreateDirectoryA(pathSoFar.c_str(), NULL);
+      }
+      CreateDirectoryA(outputDir.c_str(), NULL);
+    }
+
+    // ---- Open capture ----
+    ICaptureFile *file = RENDERDOC_OpenCaptureFile();
+    ResultDetails res = file->OpenFile(conv_str(capturePath), "rdc", NULL);
+    if(res.code != ResultCode::Succeeded)
+    {
+      std::cerr << "Error: Couldn't open capture '" << capturePath << "': "
+                << conv_str(res.Message()) << std::endl;
+      file->Shutdown();
+      WriteFailureReport("no_capture", "Cannot open capture file: " + capturePath,
+                         std::vector<DiscoverCandidate>(), gridW, gridH, requestedClass);
+      return 1;
+    }
+
+    IReplayController *renderer = NULL;
+    ResultDetails openRes = {};
+    rdctie(openRes, renderer) = file->OpenCapture(ReplayOptions(), NULL);
+    file->Shutdown();
+
+    if(!openRes.OK())
+    {
+      std::cerr << "Error: Couldn't open capture for replay '" << capturePath << "': "
+                << conv_str(openRes.Message()) << std::endl;
+      WriteFailureReport("discover_failed",
+                         "Cannot open capture for replay: " + conv_str(openRes.Message()),
+                         std::vector<DiscoverCandidate>(), gridW, gridH, requestedClass);
+      return 1;
+    }
+
+    // ---- Build action list ----
+    const rdcarray<ActionDescription> &rootActions = renderer->GetRootActions();
+    std::vector<const ActionDescription *> actions;
+    FlattenActions(rootActions, actions);
+
+    rdcarray<TextureDescription> textures = renderer->GetTextures();
+    rdcarray<ResourceDescription> resources = renderer->GetResources();
+
+    // Build resource id -> name lookup
+    std::map<ResourceId, std::string> resNames;
+    for(const ResourceDescription &rd : resources)
+      resNames[rd.resourceId] = conv_str(rd.name);
+
+    // ---- Candidate extraction ----
+    std::vector<DiscoverCandidate> candidates;
+    for(const TextureDescription &tex : textures)
+    {
+      DiscoverCandidate c;
+      c.resourceId = tex.resourceId;
+      c.resourceIdValue = ResourceIdToUint64(tex.resourceId);
+      c.width = tex.width;
+      c.height = tex.height;
+      c.format = conv_str(tex.format.Name());
+      c.msSamp = tex.msSamp;
+
+      std::map<ResourceId, std::string>::iterator nit = resNames.find(tex.resourceId);
+      if(nit != resNames.end())
+        c.name = nit->second;
+
+      rdcarray<EventUsage> usages = renderer->GetUsage(tex.resourceId);
+      for(const EventUsage &usage : usages)
+      {
+        if(IsColorWriteUsage(usage.usage))
+        {
+          if(c.firstColorEvent == 0 || usage.eventId < c.firstColorEvent)
+            c.firstColorEvent = usage.eventId;
+          if(usage.eventId > c.lastColorEvent)
+            c.lastColorEvent = usage.eventId;
+          c.colorUsageCount++;
+        }
+      }
+
+      c.outputSlotUsageCount = CountOutputSlotUses(tex.resourceId, actions);
+
+      if(c.colorUsageCount > 0)
+      {
+        c.targetClass = ClassifyTarget(c);
+        candidates.push_back(c);
+      }
+    }
+
+    renderer->Shutdown();
+
+    if(candidates.empty())
+    {
+      std::cerr << "Error: no texture with color target writes was found in the capture."
+                << std::endl;
+      WriteFailureReport("no_candidates",
+                         "no texture has color target writes; capture may not contain a "
+                         "compatible render target",
+                         candidates, gridW, gridH, requestedClass);
+      return 1;
+    }
+
+    // ---- Class filter ----
+    // When a specific class is requested (default: camera_color), drop any
+    // candidate whose class does not match. Keep the unfiltered list for the
+    // audit report so users can see what was rejected.
+    std::vector<DiscoverCandidate> allCandidates = candidates;
+    if(requestedClass != TargetClass::Unknown)
+    {
+      std::vector<DiscoverCandidate> filtered;
+      for(size_t i = 0; i < candidates.size(); i++)
+      {
+        if(candidates[i].targetClass == requestedClass)
+          filtered.push_back(candidates[i]);
+      }
+      if(filtered.empty())
+      {
+        std::cerr << "Error: no candidate matched target class '"
+                  << TargetClassName(requestedClass) << "'; see discover_report.json for all "
+                  << allCandidates.size() << " candidates." << std::endl;
+        WriteFailureReport("no_candidates",
+                           "no candidate matched target class '" +
+                               std::string(TargetClassName(requestedClass)) +
+                               "'; pass --target-class any or a different class",
+                           allCandidates, gridW, gridH, requestedClass);
+        return 1;
+      }
+      candidates = filtered;
+    }
+
+    // ---- Score ----
+    for(size_t i = 0; i < candidates.size(); i++)
+    {
+      ScoreCandidate(candidates[i], targetNameContains, targetFormatContains, widthHint,
+                     heightHint, preferFinalColorTarget);
+    }
+
+    // ---- Sort: score desc, then lastColorEvent desc, then resourceId asc ----
+    std::sort(candidates.begin(), candidates.end(),
+              [](const DiscoverCandidate &a, const DiscoverCandidate &b) {
+                if(a.score != b.score)
+                  return a.score > b.score;
+                if(a.lastColorEvent != b.lastColorEvent)
+                  return a.lastColorEvent > b.lastColorEvent;
+                return a.resourceIdValue < b.resourceIdValue;
+              });
+
+    // ---- Ambiguity rule ----
+    bool ambiguous = false;
+    if(candidates.size() >= 2)
+      ambiguous = ((int)candidates[0].score - (int)candidates[1].score) < 10;
+
+    if(ambiguous)
+    {
+      std::cerr << "Error: top discovery candidates are too close; pass "
+                   "--target-name-contains or --target-format-contains to disambiguate."
+                << std::endl;
+      WriteAmbiguousReport(candidates, allCandidates, gridW, gridH, requestedClass);
+      return 2;
+    }
+
+    // ---- Selected candidate ----
+    DiscoverCandidate &sel = candidates[0];
+
+    // Determine selected event id: last color-target usage event for the
+    // selected texture, but cap below any user-provided exclude range that
+    // starts after the first color event.
+    uint32_t selectedEventId = sel.lastColorEvent;
+    for(size_t i = 0; i < excludeRanges.size(); i++)
+    {
+      // If the last color event falls inside an excluded range, walk back to
+      // the start of that range minus one.
+      if(selectedEventId >= excludeRanges[i].start && selectedEventId <= excludeRanges[i].end)
+      {
+        if(excludeRanges[i].start > 0)
+          selectedEventId = excludeRanges[i].start - 1;
+      }
+    }
+    if(selectedEventId < sel.firstColorEvent)
+      selectedEventId = sel.lastColorEvent;
+
+    // ---- Write report and config ----
+    WriteSuccessReport(sel, candidates, allCandidates, gridW, gridH, excludeRanges,
+                       selectedEventId, requestedClass);
+
+    std::cout << "Overdraw discovery complete." << std::endl;
+    std::cout << "  selected resource_id_observed: " << sel.resourceIdValue << std::endl;
+    std::cout << "  selected event_id: " << selectedEventId << std::endl;
+    std::cout << "  selected texture: " << sel.name << std::endl;
+    std::cout << "  report: " << (outputDir + "\\discover_report.json") << std::endl;
+    std::cout << "  config: " << (outputDir + "\\overdraw.autodiscovered.config.json")
+              << std::endl;
+
+    return 0;
+  }
+
+private:
+  bool ParseGrid(const std::string &s, uint32_t &w, uint32_t &h)
+  {
+    size_t sep = s.find('x');
+    if(sep == std::string::npos)
+      sep = s.find(',');
+    if(sep == std::string::npos)
+    {
+      std::cerr << "Error: --grid format is WIDTHxHEIGHT or WIDTH,HEIGHT." << std::endl;
+      return false;
+    }
+    w = (uint32_t)atoi(s.substr(0, sep).c_str());
+    h = (uint32_t)atoi(s.substr(sep + 1).c_str());
+    return true;
+  }
+
+  bool ParseExcludeRanges(const std::string &s, std::vector<DiscoverExcludeRange> &out)
+  {
+    // "start,end;start,end"
+    size_t pos = 0;
+    while(pos <= s.size())
+    {
+      size_t semi = s.find(';', pos);
+      std::string token =
+        (semi == std::string::npos) ? s.substr(pos) : s.substr(pos, semi - pos);
+      if(!token.empty())
+      {
+        size_t comma = token.find(',');
+        if(comma == std::string::npos)
+        {
+          std::cerr << "Error: --exclude-event-range token '" << token
+                    << "' is not start,end." << std::endl;
+          return false;
+        }
+        DiscoverExcludeRange r;
+        r.start = (uint32_t)atoi(token.substr(0, comma).c_str());
+        r.end = (uint32_t)atoi(token.substr(comma + 1).c_str());
+        if(r.start > r.end)
+        {
+          std::cerr << "Error: --exclude-event-range token '" << token << "' start > end."
+                    << std::endl;
+          return false;
+        }
+        out.push_back(r);
+      }
+      if(semi == std::string::npos)
+        break;
+      pos = semi + 1;
+    }
+    return true;
+  }
+
+  void WriteSuccessReport(const DiscoverCandidate &sel,
+                          const std::vector<DiscoverCandidate> &candidates,
+                          const std::vector<DiscoverCandidate> &rejectedCandidates,
+                          uint32_t gridW, uint32_t gridH,
+                          const std::vector<DiscoverExcludeRange> &excludeRanges,
+                          uint32_t selectedEventId, TargetClass requestedClass)
+  {
+    // ---- discover_report.json ----
+    {
+      std::ostringstream oss;
+      oss << "{\n";
+      oss << "  \"status\": \"success\",\n";
+      oss << "  \"capture_path\": \"" << JsonEscape(capturePath) << "\",\n";
+      oss << "  \"target_class\": \"" << TargetClassName(requestedClass) << "\",\n";
+      oss << "  \"selected_index\": 0,\n";
+      oss << "  \"selected\": {\n";
+      // selected candidate body uses selected_event_id override
+      oss << "    \"event_id\": " << selectedEventId << ",\n";
+      oss << "    \"resource_id_observed\": \"" << sel.resourceIdValue << "\",\n";
+      oss << "    \"texture_name\": \"" << JsonEscape(sel.name) << "\",\n";
+      oss << "    \"target_class\": \"" << TargetClassName(sel.targetClass) << "\",\n";
+      oss << "    \"size\": [" << sel.width << ", " << sel.height << "],\n";
+      oss << "    \"ms_samp\": " << sel.msSamp << ",\n";
+      oss << "    \"format\": \"" << JsonEscape(sel.format) << "\",\n";
+      oss << "    \"first_color_event\": " << sel.firstColorEvent << ",\n";
+      oss << "    \"last_color_event\": " << sel.lastColorEvent << ",\n";
+      oss << "    \"color_usage_count\": " << sel.colorUsageCount << ",\n";
+      oss << "    \"output_slot_usage_count\": " << sel.outputSlotUsageCount << ",\n";
+      oss << "    \"score\": " << sel.score << ",\n";
+      oss << "    \"score_reasons\": [";
+      for(size_t i = 0; i < sel.scoreReasons.size(); i++)
+      {
+        if(i > 0)
+          oss << ", ";
+        oss << "\"" << JsonEscape(sel.scoreReasons[i]) << "\"";
+      }
+      oss << "]\n";
+      oss << "  },\n";
+      oss << "  \"candidates\": [\n";
+      for(size_t i = 0; i < candidates.size(); i++)
+      {
+        oss << "  {\n" << CandidateToJson(candidates[i]) << "  }";
+        if(i + 1 < candidates.size())
+          oss << ",";
+        oss << "\n";
+      }
+      oss << "  ],\n";
+      oss << "  \"rejected_candidates\": [\n";
+      bool firstRejected = true;
+      for(size_t i = 0; i < rejectedCandidates.size(); i++)
+      {
+        // Skip any rejected candidate that is also in the accepted list
+        // (happens when target-class is "any").
+        bool inAccepted = false;
+        for(size_t j = 0; j < candidates.size(); j++)
+        {
+          if(candidates[j].resourceIdValue == rejectedCandidates[i].resourceIdValue)
+          {
+            inAccepted = true;
+            break;
+          }
+        }
+        if(inAccepted)
+          continue;
+        if(!firstRejected)
+          oss << ",\n";
+        oss << "  {\n" << CandidateToJson(rejectedCandidates[i]) << "  }";
+        firstRejected = false;
+      }
+      if(!firstRejected)
+        oss << "\n";
+      oss << "  ]\n";
+      oss << "}\n";
+      WriteFileContent(outputDir + "\\discover_report.json", oss.str());
+    }
+
+    // ---- overdraw.autodiscovered.config.json ----
+    {
+      // Derive a short texture_name_contains from the selected name by taking
+      // the leading identifier portion up to the first dimension marker.
+      std::string nameContains = sel.name;
+      // If the user supplied a name hint, prefer it for reproducibility.
+      if(!targetNameContains.empty())
+        nameContains = targetNameContains;
+      else
+      {
+        // Trim to the substring before the first "_<digits>x<digits>" if present
+        size_t cut = std::string::npos;
+        for(size_t i = 0; i + 1 < nameContains.size(); i++)
+        {
+          if(nameContains[i] == '_' && nameContains[i + 1] >= '0' && nameContains[i + 1] <= '9')
+          {
+            cut = i;
+            break;
+          }
+        }
+        if(cut != std::string::npos)
+          nameContains = nameContains.substr(0, cut);
+        if(nameContains.empty())
+          nameContains = sel.name;
+      }
+
+      std::string formatContains = targetFormatContains.empty() ? sel.format : targetFormatContains;
+
+      std::ostringstream oss;
+      oss << "{\n";
+      oss << "  \"metric\": \"sampled_pixel_history_overdraw\",\n";
+      oss << "  \"sample_grid\": [" << gridW << ", " << gridH << "],\n";
+      oss << "  \"target\": {\n";
+      oss << "    \"event_id\": " << selectedEventId << ",\n";
+      oss << "    \"texture_name_contains\": \"" << JsonEscape(nameContains) << "\",\n";
+      oss << "    \"resource_id_observed\": \"" << sel.resourceIdValue << "\",\n";
+      oss << "    \"size\": [" << sel.width << ", " << sel.height << "],\n";
+      oss << "    \"format_contains\": \"" << JsonEscape(formatContains) << "\"\n";
+      oss << "  },\n";
+      oss << "  \"include_ranges\": {\n";
+      oss << "    \"AutoColorTargetWrites\": [" << sel.firstColorEvent << ", "
+          << selectedEventId << "]\n";
+      oss << "  },\n";
+      oss << "  \"exclude_ranges\": {";
+      for(size_t i = 0; i < excludeRanges.size(); i++)
+      {
+        if(i > 0)
+          oss << ", ";
+        oss << "\"AutoExcluded-" << i << "\": [" << excludeRanges[i].start << ", "
+            << excludeRanges[i].end << "]";
+      }
+      oss << "}\n";
+      oss << "}\n";
+      WriteFileContent(outputDir + "\\overdraw.autodiscovered.config.json", oss.str());
+    }
+  }
+
+  void WriteAmbiguousReport(const std::vector<DiscoverCandidate> &candidates,
+                            const std::vector<DiscoverCandidate> &rejectedCandidates,
+                            uint32_t gridW, uint32_t gridH, TargetClass requestedClass)
+  {
+    std::ostringstream oss;
+    oss << "{\n";
+    oss << "  \"status\": \"ambiguous\",\n";
+    oss << "  \"capture_path\": \"" << JsonEscape(capturePath) << "\",\n";
+    oss << "  \"target_class\": \"" << TargetClassName(requestedClass) << "\",\n";
+    oss << "  \"error\": \"top candidates are too close; pass --target-name-contains or "
+            "--target-format-contains to disambiguate\",\n";
+    oss << "  \"sample_grid\": [" << gridW << ", " << gridH << "],\n";
+    oss << "  \"candidates\": [\n";
+    for(size_t i = 0; i < candidates.size(); i++)
+    {
+      oss << "  {\n" << CandidateToJson(candidates[i]) << "  }";
+      if(i + 1 < candidates.size())
+        oss << ",";
+      oss << "\n";
+    }
+    oss << "  ]\n";
+    oss << "}\n";
+    WriteFileContent(outputDir + "\\discover_report.json", oss.str());
+  }
+
+  void WriteFailureReport(const std::string &status, const std::string &errorMsg,
+                          const std::vector<DiscoverCandidate> &candidates, uint32_t gridW,
+                          uint32_t gridH, TargetClass requestedClass)
+  {
+    std::ostringstream oss;
+    oss << "{\n";
+    oss << "  \"status\": \"" << JsonEscape(status) << "\",\n";
+    oss << "  \"capture_path\": \"" << JsonEscape(capturePath) << "\",\n";
+    oss << "  \"target_class\": \"" << TargetClassName(requestedClass) << "\",\n";
+    oss << "  \"error\": \"" << JsonEscape(errorMsg) << "\",\n";
+    oss << "  \"sample_grid\": [" << gridW << ", " << gridH << "],\n";
+    oss << "  \"candidates\": [\n";
+    for(size_t i = 0; i < candidates.size(); i++)
+    {
+      oss << "  {\n" << CandidateToJson(candidates[i]) << "  }";
+      if(i + 1 < candidates.size())
+        oss << ",";
+      oss << "\n";
+    }
+    oss << "  ]\n";
+    oss << "}\n";
+    WriteFileContent(outputDir + "\\discover_report.json", oss.str());
+  }
+};
+
+// ---------------------------------------------------------------------------
+// OverdrawDiscoverDualCommand
+//
+// Discovers two independent overdraw targets for captures that render a
+// low-resolution 3D scene before a high-resolution StageCameraUI pass.
+// ---------------------------------------------------------------------------
+
+struct ActionRange
+{
+  uint32_t startEvent = 0;
+  uint32_t endEvent = 0;
+};
+
+struct DiscoveredTarget
+{
+  std::string role;
+  ResourceId resourceId;
+  uint64_t resourceIdValue = 0;
+  std::string name;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t msSamp = 1;
+  std::string format;
+  uint32_t eventStart = 0;
+  uint32_t eventEnd = 0;
+};
+
+struct BridgeInfo
+{
+  uint32_t eventStart = 0;
+  uint32_t eventEnd = 0;
+  ResourceId source;
+  ResourceId destination;
+  uint64_t sourceValue = 0;
+  uint64_t destinationValue = 0;
+  std::string actionName;
+  bool countedAsOverdraw = false;
+};
+
+static bool ParseGridString(const std::string &s, uint32_t &w, uint32_t &h)
+{
+  size_t sep = s.find('x');
+  if(sep == std::string::npos)
+    sep = s.find(',');
+  if(sep == std::string::npos)
+    return false;
+  w = (uint32_t)atoi(s.substr(0, sep).c_str());
+  h = (uint32_t)atoi(s.substr(sep + 1).c_str());
+  return w != 0 && h != 0;
+}
+
+static void EnsureDirectoryRecursive(const std::string &dir)
+{
+  std::string pathSoFar;
+  for(size_t i = 0; i < dir.size(); i++)
+  {
+    pathSoFar += dir[i];
+    if(dir[i] == '\\' || dir[i] == '/')
+      CreateDirectoryA(pathSoFar.c_str(), NULL);
+  }
+  CreateDirectoryA(dir.c_str(), NULL);
+}
+
+static std::string ActionName(const ActionDescription &action, const SDFile &structuredFile)
+{
+  return conv_str(action.GetName(structuredFile));
+}
+
+static void FlattenActionSubtree(const ActionDescription &root,
+                                 std::vector<const ActionDescription *> &out)
+{
+  if(root.eventId != 0 && !root.IsFakeMarker())
+    out.push_back(&root);
+  for(const ActionDescription &child : root.children)
+    FlattenActionSubtree(child, out);
+}
+
+static const ActionDescription *FindActionByName(const rdcarray<ActionDescription> &actions,
+                                                 const SDFile &structuredFile,
+                                                 const std::string &needle)
+{
+  for(const ActionDescription &action : actions)
+  {
+    std::string name = ActionName(action, structuredFile);
+    if(name.find(needle) != std::string::npos)
+      return &action;
+
+    if(!action.children.empty())
+    {
+      const ActionDescription *found = FindActionByName(action.children, structuredFile, needle);
+      if(found)
+        return found;
+    }
+  }
+  return NULL;
+}
+
+static const ActionDescription *FindActionByEventId(
+    const std::vector<const ActionDescription *> &actions, uint32_t eventId)
+{
+  for(const ActionDescription *action : actions)
+  {
+    if(action->eventId == eventId)
+      return action;
+  }
+  return NULL;
+}
+
+static ActionRange ComputeActionRange(const std::vector<const ActionDescription *> &actions)
+{
+  ActionRange range;
+  for(const ActionDescription *action : actions)
+  {
+    if(action->eventId == 0)
+      continue;
+    if(range.startEvent == 0 || action->eventId < range.startEvent)
+      range.startEvent = action->eventId;
+    if(action->eventId > range.endEvent)
+      range.endEvent = action->eventId;
+  }
+  return range;
+}
+
+static bool FillTargetMetadata(DiscoveredTarget &target,
+                               const rdcarray<TextureDescription> &textures,
+                               const rdcarray<ResourceDescription> &resources)
+{
+  for(const TextureDescription &tex : textures)
+  {
+    if(tex.resourceId == target.resourceId)
+    {
+      target.resourceIdValue = ResourceIdToUint64(tex.resourceId);
+      target.width = tex.width;
+      target.height = tex.height;
+      target.msSamp = tex.msSamp;
+      target.format = conv_str(tex.format.Name());
+      break;
+    }
+  }
+  for(const ResourceDescription &res : resources)
+  {
+    if(res.resourceId == target.resourceId)
+    {
+      target.name = conv_str(res.name);
+      break;
+    }
+  }
+  return target.resourceId != ResourceId() && target.width != 0 && target.height != 0;
+}
+
+static std::map<ResourceId, uint32_t>
+CountOutputsInActions(const std::vector<const ActionDescription *> &actions)
+{
+  std::map<ResourceId, uint32_t> counts;
+  for(const ActionDescription *action : actions)
+  {
+    for(size_t i = 0; i < action->outputs.size(); i++)
+    {
+      ResourceId id = action->outputs[i];
+      if(id != ResourceId())
+        counts[id]++;
+    }
+  }
+  return counts;
+}
+
+static bool SelectDominantOutputTarget(const std::map<ResourceId, uint32_t> &counts,
+                                       ResourceId &selected, uint32_t &selectedCount)
+{
+  selected = ResourceId();
+  selectedCount = 0;
+  bool tie = false;
+  for(std::map<ResourceId, uint32_t>::const_iterator it = counts.begin(); it != counts.end(); ++it)
+  {
+    if(it->second > selectedCount)
+    {
+      selected = it->first;
+      selectedCount = it->second;
+      tie = false;
+    }
+    else if(it->second == selectedCount && selectedCount != 0)
+    {
+      tie = true;
+    }
+  }
+  return selected != ResourceId() && !tie;
+}
+
+static bool FindBridgeToHighTarget(const std::vector<const ActionDescription *> &actions,
+                                   const SDFile &structuredFile, ResourceId highTarget,
+                                   uint32_t beforeEvent, BridgeInfo &bridge)
+{
+  for(size_t i = actions.size(); i > 0; i--)
+  {
+    const ActionDescription *action = actions[i - 1];
+    if(action->eventId >= beforeEvent)
+      continue;
+    if(action->copyDestination == highTarget && action->copySource != ResourceId())
+    {
+      bridge.eventStart = action->eventId;
+      bridge.eventEnd = action->eventId;
+      bridge.source = action->copySource;
+      bridge.destination = action->copyDestination;
+      bridge.sourceValue = ResourceIdToUint64(action->copySource);
+      bridge.destinationValue = ResourceIdToUint64(action->copyDestination);
+      bridge.actionName = ActionName(*action, structuredFile);
+      bridge.countedAsOverdraw = false;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool FindPreStageWritesToHighTarget(IReplayController *renderer,
+                                           const std::vector<const ActionDescription *> &actions,
+                                           const SDFile &structuredFile, ResourceId highTarget,
+                                           uint32_t beforeEvent, BridgeInfo &bridge)
+{
+  uint32_t firstEvent = 0;
+  uint32_t lastEvent = 0;
+  rdcarray<EventUsage> usages = renderer->GetUsage(highTarget);
+  for(const EventUsage &usage : usages)
+  {
+    if(usage.eventId >= beforeEvent)
+      continue;
+    if(IsColorWriteUsage(usage.usage))
+    {
+      if(firstEvent == 0 || usage.eventId < firstEvent)
+        firstEvent = usage.eventId;
+      if(usage.eventId > lastEvent)
+        lastEvent = usage.eventId;
+    }
+  }
+  if(firstEvent == 0 || lastEvent == 0)
+    return false;
+
+  // Copy/blit metadata is preferred for a full bridge range. This fallback is
+  // only a bridge anchor, so use the last pre-stage write to avoid unrelated
+  // earlier high-target touches truncating the low-resolution range.
+  bridge.eventStart = lastEvent;
+  bridge.eventEnd = lastEvent;
+  bridge.destination = highTarget;
+  bridge.destinationValue = ResourceIdToUint64(highTarget);
+  const ActionDescription *action = FindActionByEventId(actions, lastEvent);
+  if(action)
+    bridge.actionName = ActionName(*action, structuredFile);
+  if(bridge.actionName.empty())
+    bridge.actionName = "pre-stage-high-target-write-fallback";
+  bridge.countedAsOverdraw = false;
+  return true;
+}
+
+static bool ComputeColorWriteRange(IReplayController *renderer, ResourceId target, uint32_t beforeEvent,
+                                   uint32_t &firstEvent, uint32_t &lastEvent)
+{
+  firstEvent = 0;
+  lastEvent = 0;
+  rdcarray<EventUsage> usages = renderer->GetUsage(target);
+  for(const EventUsage &usage : usages)
+  {
+    if(usage.eventId >= beforeEvent)
+      continue;
+    if(IsColorWriteUsage(usage.usage))
+    {
+      if(firstEvent == 0 || usage.eventId < firstEvent)
+        firstEvent = usage.eventId;
+      if(usage.eventId > lastEvent)
+        lastEvent = usage.eventId;
+    }
+  }
+  return firstEvent != 0 && lastEvent != 0;
+}
+
+static uint32_t ComputeColorWriteStats(IReplayController *renderer, ResourceId target,
+                                       uint32_t beforeEvent, uint32_t &firstEvent,
+                                       uint32_t &lastEvent)
+{
+  firstEvent = 0;
+  lastEvent = 0;
+  uint32_t count = 0;
+  rdcarray<EventUsage> usages = renderer->GetUsage(target);
+  for(const EventUsage &usage : usages)
+  {
+    if(usage.eventId >= beforeEvent)
+      continue;
+    if(IsColorWriteUsage(usage.usage))
+    {
+      if(firstEvent == 0 || usage.eventId < firstEvent)
+        firstEvent = usage.eventId;
+      if(usage.eventId > lastEvent)
+        lastEvent = usage.eventId;
+      count++;
+    }
+  }
+  return count;
+}
+
+static bool HasBridgeSourceUsageInRange(IReplayController *renderer, ResourceId target,
+                                        uint32_t startEvent, uint32_t endEvent)
+{
+  if(startEvent == 0 || endEvent == 0)
+    return false;
+  rdcarray<EventUsage> usages = renderer->GetUsage(target);
+  for(const EventUsage &usage : usages)
+  {
+    if(usage.eventId >= startEvent && usage.eventId <= endEvent &&
+       IsBridgeSourceUsage(usage.usage))
+      return true;
+  }
+  return false;
+}
+
+static std::string TextureNameContainsForConfig(const std::string &name)
+{
+  std::string nameContains = name;
+  size_t cut = std::string::npos;
+  for(size_t i = 0; i + 1 < nameContains.size(); i++)
+  {
+    if(nameContains[i] == '_' && nameContains[i + 1] >= '0' && nameContains[i + 1] <= '9')
+    {
+      cut = i;
+      break;
+    }
+  }
+  if(cut != std::string::npos)
+    nameContains = nameContains.substr(0, cut);
+  return nameContains.empty() ? name : nameContains;
+}
+
+static std::string TargetJsonBody(const DiscoveredTarget &target)
+{
+  std::ostringstream oss;
+  oss << "      \"resource_id\": \"" << ResourceIdToString(target.resourceId) << "\",\n";
+  oss << "      \"resource_id_observed\": \"" << target.resourceIdValue << "\",\n";
+  oss << "      \"texture_name\": \"" << JsonEscape(target.name) << "\",\n";
+  oss << "      \"size\": [" << target.width << ", " << target.height << "],\n";
+  oss << "      \"ms_samp\": " << target.msSamp << ",\n";
+  oss << "      \"format\": \"" << JsonEscape(target.format) << "\",\n";
+  oss << "      \"event_start\": " << target.eventStart << ",\n";
+  oss << "      \"event_end\": " << target.eventEnd << "\n";
+  return oss.str();
+}
+
+static std::string BridgeJsonBody(const BridgeInfo &bridge)
+{
+  std::ostringstream oss;
+  oss << "    \"source_result\": \"low3d\",\n";
+  oss << "    \"destination_result\": \"stage_camera_ui\",\n";
+  oss << "    \"source_resource_id\": \"" << ResourceIdToString(bridge.source) << "\",\n";
+  oss << "    \"source_resource_id_observed\": \"" << bridge.sourceValue << "\",\n";
+  oss << "    \"destination_resource_id\": \"" << ResourceIdToString(bridge.destination) << "\",\n";
+  oss << "    \"destination_resource_id_observed\": \"" << bridge.destinationValue << "\",\n";
+  oss << "    \"event_start\": " << bridge.eventStart << ",\n";
+  oss << "    \"event_end\": " << bridge.eventEnd << ",\n";
+  oss << "    \"action_name\": \"" << JsonEscape(bridge.actionName) << "\",\n";
+  oss << "    \"counted_as_overdraw\": " << (bridge.countedAsOverdraw ? "true" : "false")
+      << "\n";
+  return oss.str();
+}
+
+static std::string LowCandidateJson(const DiscoveredTarget &target)
+{
+  std::ostringstream oss;
+  oss << "    {\n";
+  oss << TargetJsonBody(target);
+  oss << "    }";
+  return oss.str();
+}
+
+struct OverdrawDiscoverDualCommand : public Command
+{
+private:
+  std::string capturePath;
+  std::string outputDir;
+  std::string gridStr;
+  std::string stageMarkerName =
+      "UniversalRenderPipeline.RenderSingleCameraInternal: Stage Camera";
+
+public:
+  OverdrawDiscoverDualCommand() : Command() {}
+
+  virtual void AddOptions(cmdline::parser &parser)
+  {
+    parser.add<std::string>("capture", 0, "Path to the .rdc capture file", true);
+    parser.add<std::string>("output-dir", 0, "Output directory for dual discovery files", true);
+    parser.add<std::string>("grid", 0, "Sample grid as WIDTHxHEIGHT or WIDTH,HEIGHT", false,
+                            "128x72");
+    parser.add<std::string>("stage-marker", 0, "Stage Camera marker name", false,
+                            stageMarkerName);
+    parser.stop_at_rest(true);
+  }
+
+  virtual const char *Description()
+  {
+    return "Discover low-resolution 3D and high-resolution StageCameraUI overdraw targets.";
+  }
+  virtual bool IsInternalOnly() { return false; }
+  virtual bool IsCaptureCommand() { return false; }
+  virtual bool HandlesUsageManually() { return false; }
+
+  virtual bool Parse(cmdline::parser &parser, GlobalEnvironment &)
+  {
+    capturePath = parser.get<std::string>("capture");
+    outputDir = parser.get<std::string>("output-dir");
+    gridStr = parser.get<std::string>("grid");
+    if(parser.exist("stage-marker"))
+      stageMarkerName = parser.get<std::string>("stage-marker");
+    return true;
+  }
+
+  virtual int Execute(const CaptureOptions &)
+  {
+    uint32_t gridW = 128, gridH = 72;
+    if(!ParseGridString(gridStr, gridW, gridH))
+    {
+      std::cerr << "Error: --grid format is WIDTHxHEIGHT or WIDTH,HEIGHT." << std::endl;
+      return 1;
+    }
+
+    EnsureDirectoryRecursive(outputDir);
+
+    ICaptureFile *file = RENDERDOC_OpenCaptureFile();
+    ResultDetails res = file->OpenFile(conv_str(capturePath), "rdc", NULL);
+    if(res.code != ResultCode::Succeeded)
+    {
+      std::string msg = "Cannot open capture file: " + capturePath;
+      std::cerr << "Error: " << msg << ": " << conv_str(res.Message()) << std::endl;
+      file->Shutdown();
+      WriteFailure("no_capture", msg, gridW, gridH);
+      return 1;
+    }
+
+    IReplayController *renderer = NULL;
+    ResultDetails openRes = {};
+    rdctie(openRes, renderer) = file->OpenCapture(ReplayOptions(), NULL);
+    file->Shutdown();
+
+    if(!openRes.OK())
+    {
+      std::string msg = "Cannot open capture for replay: " + conv_str(openRes.Message());
+      std::cerr << "Error: " << msg << std::endl;
+      WriteFailure("discover_failed", msg, gridW, gridH);
+      return 1;
+    }
+
+    const SDFile &structuredFile = renderer->GetStructuredFile();
+    const rdcarray<ActionDescription> &rootActions = renderer->GetRootActions();
+    const ActionDescription *stageMarker =
+        FindActionByName(rootActions, structuredFile, stageMarkerName);
+    if(!stageMarker)
+    {
+      renderer->Shutdown();
+      WriteFailure("stage_marker_not_found", "Stage Camera marker was not found", gridW, gridH);
+      return 1;
+    }
+
+    std::vector<const ActionDescription *> stageActions;
+    FlattenActionSubtree(*stageMarker, stageActions);
+    ActionRange stageRange = ComputeActionRange(stageActions);
+    if(stageRange.startEvent == 0 || stageRange.endEvent == 0)
+    {
+      renderer->Shutdown();
+      WriteFailure("stage_marker_empty", "Stage Camera marker has no concrete child actions", gridW,
+                   gridH);
+      return 1;
+    }
+
+    rdcarray<TextureDescription> textures = renderer->GetTextures();
+    rdcarray<ResourceDescription> resources = renderer->GetResources();
+
+    std::map<ResourceId, uint32_t> stageOutputCounts = CountOutputsInActions(stageActions);
+    ResourceId highResource;
+    uint32_t highOutputCount = 0;
+    if(!SelectDominantOutputTarget(stageOutputCounts, highResource, highOutputCount))
+    {
+      renderer->Shutdown();
+      WriteFailure("ambiguous_stage_camera_target",
+                   "Stage Camera subtree did not contain one dominant color output", gridW, gridH);
+      return 2;
+    }
+
+    DiscoveredTarget high;
+    high.role = "stage_camera_ui";
+    high.resourceId = highResource;
+    high.eventStart = stageRange.startEvent;
+    high.eventEnd = stageRange.endEvent;
+    if(!FillTargetMetadata(high, textures, resources))
+    {
+      renderer->Shutdown();
+      WriteFailure("stage_camera_target_metadata_missing",
+                   "Stage Camera output target metadata is unavailable", gridW, gridH);
+      return 1;
+    }
+
+    std::vector<const ActionDescription *> allActions;
+    FlattenActions(rootActions, allActions);
+
+    BridgeInfo bridge;
+    bool bridgeFound =
+        FindBridgeToHighTarget(allActions, structuredFile, high.resourceId, stageRange.startEvent,
+                               bridge);
+    if(!bridgeFound)
+    {
+      bridge.destination = high.resourceId;
+      bridge.destinationValue = high.resourceIdValue;
+      bridge.countedAsOverdraw = false;
+
+      const ActionDescription *bridgeMarker =
+          FindActionByName(rootActions, structuredFile, "UISplatBlit");
+      if(bridgeMarker)
+      {
+        std::vector<const ActionDescription *> bridgeActions;
+        FlattenActionSubtree(*bridgeMarker, bridgeActions);
+        ActionRange bridgeRange = ComputeActionRange(bridgeActions);
+        if(bridgeRange.startEvent != 0 && bridgeRange.endEvent != 0 &&
+           bridgeRange.endEvent < stageRange.startEvent)
+        {
+          bridge.eventStart = bridgeRange.startEvent;
+          bridge.eventEnd = bridgeRange.endEvent;
+          bridge.actionName = "UISplatBlit";
+        }
+      }
+
+      if(bridge.eventStart == 0 || bridge.eventEnd == 0)
+        FindPreStageWritesToHighTarget(renderer, allActions, structuredFile, high.resourceId,
+                                       stageRange.startEvent, bridge);
+    }
+
+    DiscoveredTarget low;
+    low.role = "low3d";
+    std::vector<DiscoveredTarget> lowCandidates;
+
+    if(bridgeFound)
+    {
+      low.resourceId = bridge.source;
+      if(!FillTargetMetadata(low, textures, resources))
+      {
+        renderer->Shutdown();
+        WriteFailure("low3d_target_metadata_missing",
+                     "Bridge source target metadata is unavailable", gridW, gridH);
+        return 1;
+      }
+    }
+    else
+    {
+      std::vector<DiscoveredTarget> cameraColorCandidates;
+      std::map<ResourceId, uint32_t> colorWriteCounts;
+      for(const TextureDescription &tex : textures)
+      {
+        DiscoveredTarget candidate;
+        candidate.role = "low3d_candidate";
+        candidate.resourceId = tex.resourceId;
+        if(!FillTargetMetadata(candidate, textures, resources))
+          continue;
+        if(candidate.width >= high.width || candidate.height >= high.height)
+          continue;
+
+        DiscoverCandidate classified;
+        classified.name = candidate.name;
+        classified.width = candidate.width;
+        classified.height = candidate.height;
+        classified.format = candidate.format;
+        classified.msSamp = candidate.msSamp;
+        if(ClassifyTarget(classified) != TargetClass::CameraColor)
+          continue;
+
+        uint32_t firstEvent = 0;
+        uint32_t lastEvent = 0;
+        uint32_t colorWriteCount =
+            ComputeColorWriteStats(renderer, candidate.resourceId, stageRange.startEvent,
+                                   firstEvent, lastEvent);
+        if(colorWriteCount == 0)
+          continue;
+        candidate.eventStart = firstEvent;
+        candidate.eventEnd = lastEvent;
+        cameraColorCandidates.push_back(candidate);
+        colorWriteCounts[candidate.resourceId] = colorWriteCount;
+      }
+
+      if(bridge.eventStart != 0 && bridge.eventEnd != 0)
+      {
+        std::vector<DiscoveredTarget> bridgeSourceCandidates;
+        for(size_t i = 0; i < cameraColorCandidates.size(); i++)
+        {
+          if(HasBridgeSourceUsageInRange(renderer, cameraColorCandidates[i].resourceId,
+                                        bridge.eventStart, bridge.eventEnd))
+            bridgeSourceCandidates.push_back(cameraColorCandidates[i]);
+        }
+
+        if(bridgeSourceCandidates.size() == 1)
+        {
+          lowCandidates = bridgeSourceCandidates;
+          for(size_t hop = 0; hop < 8 && lowCandidates.size() == 1; hop++)
+          {
+            DiscoveredTarget bridgeSource = lowCandidates[0];
+            uint32_t bridgeSourceWrites = colorWriteCounts[bridgeSource.resourceId];
+            if(bridgeSourceWrites != 1 || bridgeSource.eventStart == 0)
+              break;
+
+            std::vector<DiscoveredTarget> upstreamCandidates;
+            for(size_t i = 0; i < cameraColorCandidates.size(); i++)
+            {
+              if(cameraColorCandidates[i].resourceId == bridgeSource.resourceId)
+                continue;
+              if(HasBridgeSourceUsageInRange(renderer, cameraColorCandidates[i].resourceId,
+                                            bridgeSource.eventStart, bridgeSource.eventEnd))
+                upstreamCandidates.push_back(cameraColorCandidates[i]);
+            }
+            if(upstreamCandidates.size() == 1)
+              lowCandidates = upstreamCandidates;
+            else
+              break;
+          }
+        }
+        else
+        {
+          lowCandidates = bridgeSourceCandidates;
+        }
+      }
+
+      if(lowCandidates.empty())
+        lowCandidates = cameraColorCandidates;
+
+      if(lowCandidates.size() != 1)
+      {
+        renderer->Shutdown();
+        WriteAmbiguousLowReport(lowCandidates, high, gridW, gridH);
+        return 2;
+      }
+      low = lowCandidates[0];
+      bridge.source = low.resourceId;
+      bridge.sourceValue = low.resourceIdValue;
+      bridge.destination = high.resourceId;
+      bridge.destinationValue = high.resourceIdValue;
+      if(bridge.actionName.empty())
+        bridge.actionName = "pre-stage-output-fallback";
+      if(bridge.eventStart == 0 || bridge.eventEnd == 0)
+      {
+        bridge.eventStart = low.eventEnd;
+        bridge.eventEnd = low.eventEnd;
+      }
+    }
+
+    uint32_t lowCutoff = bridge.eventStart != 0 ? bridge.eventStart : stageRange.startEvent;
+    if(!ComputeColorWriteRange(renderer, low.resourceId, lowCutoff, low.eventStart, low.eventEnd))
+    {
+      renderer->Shutdown();
+      WriteFailure("low3d_target_has_no_color_writes",
+                   "Selected low3d target has no color writes before the bridge/stage range", gridW,
+                   gridH);
+      return 1;
+    }
+
+    renderer->Shutdown();
+
+    if(low.resourceId == high.resourceId || low.width >= high.width || low.height >= high.height ||
+       low.eventStart == 0 || low.eventEnd == 0)
+    {
+      WriteFailure("invalid_low3d_target",
+                   "Selected low3d target is not a distinct smaller pre-stage color target", gridW,
+                   gridH);
+      return 1;
+    }
+
+    WriteOutputs(low, high, bridge, gridW, gridH);
+
+    std::cout << "Dual overdraw discovery complete." << std::endl;
+    std::cout << "  low3d resource_id_observed: " << low.resourceIdValue << std::endl;
+    std::cout << "  stage_camera_ui resource_id_observed: " << high.resourceIdValue << std::endl;
+    std::cout << "  manifest: " << (outputDir + "\\dual_manifest.json") << std::endl;
+    return 0;
+  }
+
+private:
+  void WriteFailure(const std::string &status, const std::string &errorMsg, uint32_t gridW,
+                    uint32_t gridH)
+  {
+    std::ostringstream oss;
+    oss << "{\n";
+    oss << "  \"status\": \"" << JsonEscape(status) << "\",\n";
+    oss << "  \"capture_path\": \"" << JsonEscape(capturePath) << "\",\n";
+    oss << "  \"sample_grid\": [" << gridW << ", " << gridH << "],\n";
+    oss << "  \"stage_marker\": \"" << JsonEscape(stageMarkerName) << "\",\n";
+    oss << "  \"error\": \"" << JsonEscape(errorMsg) << "\"\n";
+    oss << "}\n";
+    WriteFileContent(outputDir + "\\discover.dual_report.json", oss.str());
+  }
+
+  void WriteAmbiguousLowReport(const std::vector<DiscoveredTarget> &candidates,
+                               const DiscoveredTarget &high, uint32_t gridW, uint32_t gridH)
+  {
+    std::ostringstream oss;
+    oss << "{\n";
+    oss << "  \"status\": \"ambiguous_low3d_target\",\n";
+    oss << "  \"capture_path\": \"" << JsonEscape(capturePath) << "\",\n";
+    oss << "  \"sample_grid\": [" << gridW << ", " << gridH << "],\n";
+    oss << "  \"stage_marker\": \"" << JsonEscape(stageMarkerName) << "\",\n";
+    oss << "  \"stage_camera_ui\": {\n";
+    oss << TargetJsonBody(high);
+    oss << "  },\n";
+    oss << "  \"low3d_candidates\": [\n";
+    for(size_t i = 0; i < candidates.size(); i++)
+    {
+      if(i > 0)
+        oss << ",\n";
+      oss << LowCandidateJson(candidates[i]);
+    }
+    if(!candidates.empty())
+      oss << "\n";
+    oss << "  ]\n";
+    oss << "}\n";
+    WriteFileContent(outputDir + "\\discover.dual_report.json", oss.str());
+  }
+
+  void WriteConfig(const std::string &path, const DiscoveredTarget &target,
+                   const std::string &rangeName, uint32_t gridW, uint32_t gridH,
+                   const std::string &excludeName, const ActionRange &excludeRange)
+  {
+    std::ostringstream oss;
+    oss << "{\n";
+    oss << "  \"metric\": \"sampled_pixel_history_overdraw\",\n";
+    oss << "  \"sample_grid\": [" << gridW << ", " << gridH << "],\n";
+    oss << "  \"target\": {\n";
+    oss << "    \"event_id\": " << target.eventEnd << ",\n";
+    oss << "    \"texture_name_contains\": \""
+        << JsonEscape(TextureNameContainsForConfig(target.name)) << "\",\n";
+    oss << "    \"resource_id_observed\": \"" << target.resourceIdValue << "\",\n";
+    oss << "    \"size\": [" << target.width << ", " << target.height << "],\n";
+    oss << "    \"format_contains\": \"" << JsonEscape(target.format) << "\"\n";
+    oss << "  },\n";
+    oss << "  \"include_ranges\": {\n";
+    oss << "    \"" << JsonEscape(rangeName) << "\": [" << target.eventStart << ", "
+        << target.eventEnd << "]\n";
+    oss << "  },\n";
+    oss << "  \"exclude_ranges\": {";
+    if(!excludeName.empty() && excludeRange.startEvent != 0 && excludeRange.endEvent != 0)
+    {
+      oss << "\n";
+      oss << "    \"" << JsonEscape(excludeName) << "\": [" << excludeRange.startEvent << ", "
+          << excludeRange.endEvent << "]\n";
+      oss << "  }\n";
+    }
+    else
+    {
+      oss << "}\n";
+    }
+    oss << "}\n";
+    WriteFileContent(path, oss.str());
+  }
+
+  void WriteOutputs(const DiscoveredTarget &low, const DiscoveredTarget &high,
+                    const BridgeInfo &bridge, uint32_t gridW, uint32_t gridH)
+  {
+    ActionRange noExclude;
+    ActionRange stageExclude;
+    stageExclude.startEvent = high.eventStart;
+    stageExclude.endEvent = high.eventEnd;
+
+    WriteConfig(outputDir + "\\low3d.config.json", low, "LowResolution3D", gridW, gridH,
+                "StageCameraUI", stageExclude);
+    WriteConfig(outputDir + "\\stage_camera_ui.config.json", high, "StageCameraUI", gridW, gridH,
+                "", noExclude);
+
+    std::ostringstream report;
+    report << "{\n";
+    report << "  \"status\": \"success\",\n";
+    report << "  \"capture_path\": \"" << JsonEscape(capturePath) << "\",\n";
+    report << "  \"sample_grid\": [" << gridW << ", " << gridH << "],\n";
+    report << "  \"stage_marker\": \"" << JsonEscape(stageMarkerName) << "\",\n";
+    report << "  \"low3d\": {\n";
+    report << TargetJsonBody(low);
+    report << "  },\n";
+    report << "  \"stage_camera_ui\": {\n";
+    report << TargetJsonBody(high);
+    report << "  },\n";
+    report << "  \"bridge\": {\n";
+    report << BridgeJsonBody(bridge);
+    report << "  }\n";
+    report << "}\n";
+    WriteFileContent(outputDir + "\\discover.dual_report.json", report.str());
+
+    std::ostringstream manifest;
+    manifest << "{\n";
+    manifest << "  \"status\": \"success\",\n";
+    manifest << "  \"capture_path\": \"" << JsonEscape(capturePath) << "\",\n";
+    manifest << "  \"sample_grid\": [" << gridW << ", " << gridH << "],\n";
+    manifest << "  \"stage_marker\": \"" << JsonEscape(stageMarkerName) << "\",\n";
+    manifest << "  \"results\": {\n";
+    manifest << "    \"low3d\": {\n";
+    manifest << "      \"config_path\": \"low3d.config.json\",\n";
+    manifest << "      \"target\": {\n";
+    manifest << TargetJsonBody(low);
+    manifest << "      }\n";
+    manifest << "    },\n";
+    manifest << "    \"stage_camera_ui\": {\n";
+    manifest << "      \"config_path\": \"stage_camera_ui.config.json\",\n";
+    manifest << "      \"target\": {\n";
+    manifest << TargetJsonBody(high);
+    manifest << "      }\n";
+    manifest << "    }\n";
+    manifest << "  },\n";
+    manifest << "  \"bridge\": {\n";
+    manifest << BridgeJsonBody(bridge);
+    manifest << "  },\n";
+    manifest << "  \"interpretation\": \"Do not add low3d.mean and stage_camera_ui.mean "
+                "directly; they are sampled on different render targets/resolutions.\"\n";
+    manifest << "}\n";
+    WriteFileContent(outputDir + "\\dual_manifest.json", manifest.str());
+  }
+};
+
+Command *CreateOverdrawDiscoverCommand()
+{
+  return new OverdrawDiscoverCommand();
+}
+
+Command *CreateOverdrawDiscoverDualCommand()
+{
+  return new OverdrawDiscoverDualCommand();
 }

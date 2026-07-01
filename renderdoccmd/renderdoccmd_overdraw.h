@@ -27,3 +27,5 @@
 #include "renderdoccmd.h"
 
 Command *CreateOverdrawSampleCommand();
+Command *CreateOverdrawDiscoverCommand();
+Command *CreateOverdrawDiscoverDualCommand();
