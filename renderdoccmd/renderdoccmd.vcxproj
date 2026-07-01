@@ -198,6 +198,7 @@
       <ExcludedFromBuild>true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="renderdoccmd_win32.cpp" />
+    <ClCompile Include="renderdoccmd_overdraw.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="renderdoccmd.rc" />
@@ -206,6 +207,7 @@
     <ClInclude Include="..\renderdoc\3rdparty\miniz\miniz.h" />
     <ClInclude Include="3rdparty\cmdline\cmdline.h" />
     <ClInclude Include="renderdoccmd.h" />
+    <ClInclude Include="renderdoccmd_overdraw.h" />
     <ClInclude Include="resource.h" />
     <ClInclude Include="targetver.h" />
   </ItemGroup>

@@ -24,6 +24,7 @@
  ******************************************************************************/
 
 #include "renderdoccmd.h"
+#include "renderdoccmd_overdraw.h"
 #include <app/renderdoc_app.h>
 #include <replay/version.h>
 #include <string>
@@ -1574,6 +1575,9 @@ int renderdoccmd(GlobalEnvironment &env, std::vector<std::string> &argv)
     add_command("convert", new ConvertCommand());
     add_command("embed", new EmbeddedSectionCommand(false));
     add_command("extract", new EmbeddedSectionCommand(true));
+    add_command("overdraw-sample", CreateOverdrawSampleCommand());
+    add_command("overdraw-discover", CreateOverdrawDiscoverCommand());
+    add_command("overdraw-discover-dual", CreateOverdrawDiscoverDualCommand());
 #endif    // !defined(RDOC_SELFCAPTURE_LIMITEDAPI)
 
     if(argv.size() <= 1)
