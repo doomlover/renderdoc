@@ -1090,6 +1090,17 @@ texture to something compatible with the target file format.
 )");
   virtual ResultDetails SaveTexture(const TextureSave &saveData, const rdcstr &path) = 0;
 
+  DOCUMENT(R"(Render a full-resolution transparent overdraw counter for one color target across
+an explicit list of draw events.
+
+:param ResourceId target: The color target to count fragments for.
+:param List[int] eventIds: The draw event ids to replay and count.
+:return: The flattened counter image as one uint per target pixel in row-major order.
+:rtype: Tuple[ResultDetails, List[int]]
+)");
+  virtual rdcpair<ResultDetails, rdcarray<uint32_t>> RenderTransparentOverdrawCounter(
+      ResourceId target, const rdcarray<uint32_t> &eventIds) = 0;
+
   DOCUMENT(R"(Retrieve the generated data from one of the geometry processing shader stages.
 
 :param int instance: The index of the instance to retrieve data for, or 0 for non-instanced draws.

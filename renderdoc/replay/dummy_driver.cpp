@@ -336,6 +336,14 @@ ResourceId DummyDriver::RenderOverlay(ResourceId texid, FloatVector clearCol, De
   return ResourceId();
 }
 
+rdcpair<ResultDetails, rdcarray<uint32_t>> DummyDriver::RenderTransparentOverdrawCounter(
+    ResourceId target, const rdcarray<uint32_t> &eventIds)
+{
+  RDResult res(ResultCode::APIUnsupported,
+               "Transparent overdraw counter is unsupported on dummy replay driver");
+  return {res, rdcarray<uint32_t>()};
+}
+
 bool DummyDriver::IsRenderOutput(ResourceId id)
 {
   return false;

@@ -240,6 +240,14 @@ public:
   virtual ResourceId RenderOverlay(ResourceId texid, FloatVector clearCol, DebugOverlay overlay,
                                    uint32_t eventId, const rdcarray<uint32_t> &passEvents) = 0;
 
+  virtual rdcpair<ResultDetails, rdcarray<uint32_t>> RenderTransparentOverdrawCounter(
+      ResourceId target, const rdcarray<uint32_t> &eventIds)
+  {
+    RDResult res(ResultCode::APIUnsupported,
+                 "Transparent overdraw counter is unsupported on this replay driver");
+    return {res, rdcarray<uint32_t>()};
+  }
+
   virtual bool IsRenderOutput(ResourceId id) = 0;
 
   virtual void FileChanged() = 0;

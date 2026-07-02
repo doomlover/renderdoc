@@ -37,6 +37,386 @@
 #include "d3d11_resources.h"
 
 #include "data/hlsl/hlsl_cbuffers.h"
+#include "api/replay/common_pipestate.h"
+
+rdcpair<ResultDetails, rdcarray<uint32_t>> D3D11Replay::RenderTransparentOverdrawCounter(
+    ResourceId target, const rdcarray<uint32_t> &eventIds)
+{
+  rdcarray<uint32_t> counters;
+  auto fail = [](ResultCode code, const rdcstr &message) {
+    RDCERR("%s", message.c_str());
+    return make_rdcpair((ResultDetails)RDResult(code, message), rdcarray<uint32_t>());
+  };
+  ResultDetails success;
+  success = ResultCode::Succeeded;
+
+  if(eventIds.empty())
+    return make_rdcpair(success, counters);
+
+  TextureShaderDetails details = GetDebugManager()->GetShaderDetails(target, CompType::UInt, true);
+  if(details.texFmt == DXGI_FORMAT_UNKNOWN)
+  {
+    return fail(ResultCode::InvalidParameter,
+                StringFormat::Fmt("Couldn't resolve target texture %s for transparent overdraw "
+                                  "counter",
+                                  ToStr(target).c_str()));
+  }
+
+  if(details.sampleCount > 1)
+  {
+    return fail(ResultCode::APIHardwareUnsupported,
+                "transparent-overdraw-counter MVP does not support MSAA targets");
+  }
+
+  const uint32_t width = details.texWidth;
+  const uint32_t height = details.texHeight;
+  if(width == 0 || height == 0)
+  {
+    return fail(ResultCode::InvalidParameter,
+                StringFormat::Fmt("Target texture %s has invalid dimensions %ux%u",
+                                  ToStr(target).c_str(), width, height));
+  }
+
+  D3D11_TEXTURE2D_DESC counterDesc = {};
+  counterDesc.Width = width;
+  counterDesc.Height = height;
+  counterDesc.MipLevels = 1;
+  counterDesc.ArraySize = 1;
+  counterDesc.Format = DXGI_FORMAT_R32_UINT;
+  counterDesc.SampleDesc.Count = 1;
+  counterDesc.SampleDesc.Quality = 0;
+  counterDesc.Usage = D3D11_USAGE_DEFAULT;
+  counterDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+
+  ID3D11Texture2D *counterTex = NULL;
+  ID3D11UnorderedAccessView *counterUAV = NULL;
+  ID3D11Texture2D *counterReadback = NULL;
+
+  HRESULT hr = m_pDevice->CreateTexture2D(&counterDesc, NULL, &counterTex);
+  if(FAILED(hr) || counterTex == NULL)
+  {
+    return fail(ResultCode::InternalError,
+                StringFormat::Fmt(
+                    "Failed to create transparent overdraw counter texture HRESULT: %s",
+                    ToStr(hr).c_str()));
+  }
+
+  hr = m_pDevice->CreateUnorderedAccessView(counterTex, NULL, &counterUAV);
+  if(FAILED(hr) || counterUAV == NULL)
+  {
+    SAFE_RELEASE(counterTex);
+    return fail(ResultCode::InternalError,
+                StringFormat::Fmt("Failed to create transparent overdraw counter UAV HRESULT: %s",
+                                  ToStr(hr).c_str()));
+  }
+
+  D3D11_TEXTURE2D_DESC readbackDesc = counterDesc;
+  readbackDesc.BindFlags = 0;
+  readbackDesc.Usage = D3D11_USAGE_STAGING;
+  readbackDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  hr = m_pDevice->CreateTexture2D(&readbackDesc, NULL, &counterReadback);
+  if(FAILED(hr) || counterReadback == NULL)
+  {
+    SAFE_RELEASE(counterUAV);
+    SAFE_RELEASE(counterTex);
+    return fail(
+        ResultCode::InternalError,
+        StringFormat::Fmt("Failed to create transparent overdraw counter readback texture "
+                          "HRESULT: %s",
+                          ToStr(hr).c_str()));
+  }
+
+  ID3D11Texture2D *shaddepthOutput = NULL;
+  ID3D11DepthStencilView *shaddepthOutputDSV = NULL;
+  ID3D11ShaderResourceView *shaddepthOutputStencilSRV = NULL;
+  ID3D11Buffer *counterDimCBuf = NULL;
+
+  {
+    D3D11_TEXTURE2D_DESC shadoutDesc = {
+        width,
+        height,
+        1U,
+        1U,
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+        {1, 0},
+        D3D11_USAGE_DEFAULT,
+        D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE,
+        0,
+        0,
+    };
+
+    hr = m_pDevice->CreateTexture2D(&shadoutDesc, NULL, &shaddepthOutput);
+    if(FAILED(hr) || shaddepthOutput == NULL)
+    {
+      SAFE_RELEASE(counterReadback);
+      SAFE_RELEASE(counterUAV);
+      SAFE_RELEASE(counterTex);
+      return fail(
+          ResultCode::InternalError,
+          StringFormat::Fmt("Failed to create transparent overdraw staging depth texture "
+                            "HRESULT: %s",
+                            ToStr(hr).c_str()));
+    }
+
+    D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
+    dsvDesc.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    dsvDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    dsvDesc.Texture2D.MipSlice = 0;
+    hr = m_pDevice->CreateDepthStencilView(shaddepthOutput, &dsvDesc, &shaddepthOutputDSV);
+    if(FAILED(hr) || shaddepthOutputDSV == NULL)
+    {
+      SAFE_RELEASE(shaddepthOutput);
+      SAFE_RELEASE(counterReadback);
+      SAFE_RELEASE(counterUAV);
+      SAFE_RELEASE(counterTex);
+      return fail(
+          ResultCode::InternalError,
+          StringFormat::Fmt("Failed to create transparent overdraw staging depth DSV HRESULT: %s",
+                            ToStr(hr).c_str()));
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC stencilSRVDesc = {};
+    stencilSRVDesc.Format = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+    stencilSRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    stencilSRVDesc.Texture2D.MostDetailedMip = 0;
+    stencilSRVDesc.Texture2D.MipLevels = 1;
+    hr = m_pDevice->CreateShaderResourceView(shaddepthOutput, &stencilSRVDesc,
+                                             &shaddepthOutputStencilSRV);
+    if(FAILED(hr) || shaddepthOutputStencilSRV == NULL)
+    {
+      SAFE_RELEASE(shaddepthOutputDSV);
+      SAFE_RELEASE(shaddepthOutput);
+      SAFE_RELEASE(counterReadback);
+      SAFE_RELEASE(counterUAV);
+      SAFE_RELEASE(counterTex);
+      return fail(ResultCode::InternalError,
+                  StringFormat::Fmt("Failed to create transparent overdraw stencil SRV HRESULT: %s",
+                                    ToStr(hr).c_str()));
+    }
+  }
+
+  uint32_t counterDims[4] = {width, height, 0, 0};
+  counterDimCBuf = GetDebugManager()->MakeCBuffer(&counterDims, sizeof(counterDims));
+  if(counterDimCBuf == NULL)
+  {
+    SAFE_RELEASE(shaddepthOutputStencilSRV);
+    SAFE_RELEASE(shaddepthOutputDSV);
+    SAFE_RELEASE(shaddepthOutput);
+    SAFE_RELEASE(counterReadback);
+    SAFE_RELEASE(counterUAV);
+    SAFE_RELEASE(counterTex);
+    return fail(ResultCode::InternalError,
+                "Failed to create transparent overdraw resolve constant buffer");
+  }
+
+  UINT clearVals[4] = {};
+  m_pImmediateContext->ClearUnorderedAccessViewUint(counterUAV, clearVals);
+
+  for(size_t i = 0; i < eventIds.size(); i++)
+  {
+    uint32_t eventId = eventIds[i];
+
+    ReplayLog(eventId, eReplay_WithoutDraw);
+
+    // NOTE: Do not read m_D3D11PipelineState here. It is only refreshed by
+    // SavePipelineState (called via SetFrameEvent), not by ReplayLog, so it
+    // would be stale relative to this event. The plan builder already
+    // filtered RT-binding and color-writeMask using correct SetFrameEvent
+    // state, so those checks are not repeated. Blend factor/sampleMask are
+    // read from the live D3D11RenderState below.
+    //
+    // The original depth/stencil state is intentionally not consulted: the
+    // counter rebinds its own freshly-cleared depth/stencil view
+    // (shaddepthOutputDSV) and its own depth/stencil state (countDS: depth
+    // disabled, depth-write zero, stencil INCR_SAT on pass) before
+    // eReplay_OnlyDraw, so the event's original depth/stencil configuration
+    // cannot affect the count. Counting all passing fragments regardless of
+    // original depth/stencil is the intended hotspot-localization behavior.
+    D3D11RenderState *rs = m_pImmediateContext->GetCurrentPipelineState();
+    if(rs == NULL)
+    {
+      SAFE_RELEASE(counterDimCBuf);
+      SAFE_RELEASE(shaddepthOutputStencilSRV);
+      SAFE_RELEASE(shaddepthOutputDSV);
+      SAFE_RELEASE(shaddepthOutput);
+      SAFE_RELEASE(counterReadback);
+      SAFE_RELEASE(counterUAV);
+      SAFE_RELEASE(counterTex);
+      return fail(ResultCode::InternalError,
+                  StringFormat::Fmt("No live D3D11 render state available for event %u", eventId));
+    }
+
+    D3D11RenderState oldstate = *m_pImmediateContext->GetCurrentPipelineState();
+
+    ID3D11RasterizerState *curRS = NULL;
+    m_pImmediateContext->RSGetState(&curRS);
+    D3D11_RASTERIZER_DESC rsDesc = {
+        D3D11_FILL_SOLID,
+        D3D11_CULL_BACK,
+        FALSE,
+        D3D11_DEFAULT_DEPTH_BIAS,
+        D3D11_DEFAULT_DEPTH_BIAS_CLAMP,
+        D3D11_DEFAULT_SLOPE_SCALED_DEPTH_BIAS,
+        TRUE,
+        FALSE,
+        FALSE,
+        FALSE,
+    };
+    if(curRS)
+      curRS->GetDesc(&rsDesc);
+    SAFE_RELEASE(curRS);
+    rsDesc.MultisampleEnable = FALSE;
+    ID3D11RasterizerState *newRS = NULL;
+    hr = m_pDevice->CreateRasterizerState(&rsDesc, &newRS);
+    if(FAILED(hr) || newRS == NULL)
+    {
+      oldstate.ApplyState(m_pImmediateContext);
+      SAFE_RELEASE(counterDimCBuf);
+      SAFE_RELEASE(shaddepthOutputStencilSRV);
+      SAFE_RELEASE(shaddepthOutputDSV);
+      SAFE_RELEASE(shaddepthOutput);
+      SAFE_RELEASE(counterReadback);
+      SAFE_RELEASE(counterUAV);
+      SAFE_RELEASE(counterTex);
+      return fail(ResultCode::InternalError,
+                  StringFormat::Fmt(
+                      "Failed to create transparent overdraw rasterizer state HRESULT: %s",
+                      ToStr(hr).c_str()));
+    }
+    m_pImmediateContext->RSSetState(newRS);
+    SAFE_RELEASE(newRS);
+
+    UINT sampleMask = rs->OM.SampleMask;
+    float blendFactor[4] = {rs->OM.BlendFactor[0], rs->OM.BlendFactor[1],
+                            rs->OM.BlendFactor[2], rs->OM.BlendFactor[3]};
+    m_pImmediateContext->OMSetBlendState(m_PixelHistory.NopBlendState, blendFactor, sampleMask);
+
+    D3D11_DEPTH_STENCIL_DESC dsDesc = {
+        FALSE,
+        D3D11_DEPTH_WRITE_MASK_ZERO,
+        D3D11_COMPARISON_ALWAYS,
+        TRUE,
+        0xff,
+        0xff,
+        {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_INCR_SAT,
+         D3D11_COMPARISON_ALWAYS},
+        {D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_INCR_SAT,
+         D3D11_COMPARISON_ALWAYS},
+    };
+
+    ID3D11DepthStencilState *countDS = NULL;
+    hr = m_pDevice->CreateDepthStencilState(&dsDesc, &countDS);
+    if(FAILED(hr) || countDS == NULL)
+    {
+      oldstate.ApplyState(m_pImmediateContext);
+      SAFE_RELEASE(counterDimCBuf);
+      SAFE_RELEASE(shaddepthOutputStencilSRV);
+      SAFE_RELEASE(shaddepthOutputDSV);
+      SAFE_RELEASE(shaddepthOutput);
+      SAFE_RELEASE(counterReadback);
+      SAFE_RELEASE(counterUAV);
+      SAFE_RELEASE(counterTex);
+      return fail(ResultCode::InternalError,
+                  StringFormat::Fmt(
+                      "Failed to create transparent overdraw depth/stencil state HRESULT: %s",
+                      ToStr(hr).c_str()));
+    }
+
+    m_pImmediateContext->ClearDepthStencilView(
+        shaddepthOutputDSV, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+    m_pImmediateContext->OMSetDepthStencilState(countDS, 0);
+    SAFE_RELEASE(countDS);
+    m_pImmediateContext->OMSetRenderTargets(0, NULL, shaddepthOutputDSV);
+
+    ReplayLog(eventId, eReplay_OnlyDraw);
+
+    // Unbind the stencil DSV from the output merger before reading it back as
+    // a shader resource. D3D11 forbids a resource being simultaneously bound
+    // for depth/stencil write and SRV read; the wrapped context would null
+    // out the SRV otherwise, leaving the resolve CS reading all zeros.
+    m_pImmediateContext->OMSetRenderTargets(0, NULL, NULL);
+
+    ID3D11ComputeShader *prevCS = NULL;
+    ID3D11ClassInstance *prevCSInst[D3D11_SHADER_MAX_INTERFACES] = {};
+    UINT prevCSNumInst = D3D11_SHADER_MAX_INTERFACES;
+    ID3D11Buffer *prevCSCBuf[3] = {};
+    ID3D11ShaderResourceView *prevCSSRVs[16] = {};
+    ID3D11UnorderedAccessView *prevCSUAVs[D3D11_1_UAV_SLOT_COUNT] = {};
+    UINT initCounts[D3D11_1_UAV_SLOT_COUNT];
+    memset(&initCounts[0], 0xff, sizeof(initCounts));
+
+    m_pImmediateContext->CSGetShader(&prevCS, prevCSInst, &prevCSNumInst);
+    m_pImmediateContext->CSGetConstantBuffers(0, ARRAY_COUNT(prevCSCBuf), prevCSCBuf);
+    m_pImmediateContext->CSGetShaderResources(0, ARRAY_COUNT(prevCSSRVs), prevCSSRVs);
+    m_pImmediateContext->CSGetUnorderedAccessViews(0, ARRAY_COUNT(prevCSUAVs), prevCSUAVs);
+
+    m_pImmediateContext->CSSetConstantBuffers(2, 1, &counterDimCBuf);
+    m_pImmediateContext->CSSetShaderResources(15, 1, &shaddepthOutputStencilSRV);
+    m_pImmediateContext->CSSetUnorderedAccessViews(4, 1, &counterUAV, initCounts);
+    m_pImmediateContext->CSSetShader(m_PixelHistory.StencilResolveCS, NULL, 0);
+    m_pImmediateContext->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
+
+    ID3D11ShaderResourceView *nullSRV[1] = {NULL};
+    ID3D11UnorderedAccessView *nullUAV[1] = {NULL};
+    m_pImmediateContext->CSSetShaderResources(15, 1, nullSRV);
+    m_pImmediateContext->CSSetUnorderedAccessViews(4, 1, nullUAV, initCounts);
+
+    m_pImmediateContext->CSSetShader(prevCS, prevCSInst, prevCSNumInst);
+    m_pImmediateContext->CSSetConstantBuffers(0, ARRAY_COUNT(prevCSCBuf), prevCSCBuf);
+    m_pImmediateContext->CSSetShaderResources(0, ARRAY_COUNT(prevCSSRVs), prevCSSRVs);
+    m_pImmediateContext->CSSetUnorderedAccessViews(0, ARRAY_COUNT(prevCSUAVs), prevCSUAVs,
+                                                   initCounts);
+
+    SAFE_RELEASE(prevCS);
+    for(UINT inst = 0; inst < prevCSNumInst; inst++)
+      SAFE_RELEASE(prevCSInst[inst]);
+    for(size_t buf = 0; buf < ARRAY_COUNT(prevCSCBuf); buf++)
+      SAFE_RELEASE(prevCSCBuf[buf]);
+    for(size_t srv = 0; srv < ARRAY_COUNT(prevCSSRVs); srv++)
+      SAFE_RELEASE(prevCSSRVs[srv]);
+    for(size_t uav = 0; uav < ARRAY_COUNT(prevCSUAVs); uav++)
+      SAFE_RELEASE(prevCSUAVs[uav]);
+
+    oldstate.ApplyState(m_pImmediateContext);
+  }
+
+  m_pImmediateContext->CopyResource(counterReadback, counterTex);
+
+  D3D11_MAPPED_SUBRESOURCE mapped = {};
+  hr = m_pImmediateContext->Map(counterReadback, 0, D3D11_MAP_READ, 0, &mapped);
+  if(FAILED(hr))
+  {
+    SAFE_RELEASE(counterDimCBuf);
+    SAFE_RELEASE(shaddepthOutputStencilSRV);
+    SAFE_RELEASE(shaddepthOutputDSV);
+    SAFE_RELEASE(shaddepthOutput);
+    SAFE_RELEASE(counterReadback);
+    SAFE_RELEASE(counterUAV);
+    SAFE_RELEASE(counterTex);
+    return fail(ResultCode::InternalError,
+                StringFormat::Fmt(
+                    "Failed to map transparent overdraw counter readback HRESULT: %s",
+                    ToStr(hr).c_str()));
+  }
+
+  counters.resize((size_t)width * (size_t)height);
+  for(uint32_t y = 0; y < height; y++)
+  {
+    const uint32_t *src = (const uint32_t *)((const byte *)mapped.pData + mapped.RowPitch * y);
+    memcpy(&counters[(size_t)y * (size_t)width], src, sizeof(uint32_t) * width);
+  }
+  m_pImmediateContext->Unmap(counterReadback, 0);
+
+  SAFE_RELEASE(counterDimCBuf);
+  SAFE_RELEASE(shaddepthOutputStencilSRV);
+  SAFE_RELEASE(shaddepthOutputDSV);
+  SAFE_RELEASE(shaddepthOutput);
+  SAFE_RELEASE(counterReadback);
+  SAFE_RELEASE(counterUAV);
+  SAFE_RELEASE(counterTex);
+
+  return make_rdcpair(success, counters);
+}
 
 static void SetRTVDesc(D3D11_RENDER_TARGET_VIEW_DESC &rtDesc, const D3D11_TEXTURE2D_DESC &texDesc,
                        const RenderOutputSubresource &sub)

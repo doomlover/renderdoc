@@ -146,3 +146,24 @@ float4 RENDERDOC_PrimitiveIDPS(uint prim : SV_PrimitiveID) : SV_Target0
 {
   return asfloat(prim).xxxx;
 }
+
+cbuffer cb2 : register(b2)
+{
+  uint2 transparentCounterDimensions;
+  uint2 transparentCounterPadding;
+};
+
+Texture2D<uint2> transparentCounterStencil : register(t15);
+RWTexture2D<uint> transparentCounterUAV : register(u4);
+
+[numthreads(8, 8, 1)] void RENDERDOC_TransparentStencilResolve(uint3 tid : SV_DispatchThreadID)
+{
+  if(tid.x >= transparentCounterDimensions.x || tid.y >= transparentCounterDimensions.y)
+    return;
+
+  uint stencilCount = transparentCounterStencil.Load(int3(tid.xy, 0)).g;
+  if(stencilCount == 0)
+    return;
+
+  InterlockedAdd(transparentCounterUAV[tid.xy], stencilCount);
+}

@@ -1920,6 +1920,8 @@ void D3D11Replay::PixelHistory::Init(WrappedID3D11Device *device)
   {
     rdcstr hlsl = GetEmbeddedResource(pixelhistory_hlsl);
 
+    StencilResolveCS =
+        shaderCache->MakeCShader(hlsl.c_str(), "RENDERDOC_TransparentStencilResolve", "cs_5_0");
     PrimitiveIDPS = shaderCache->MakePShader(hlsl.c_str(), "RENDERDOC_PrimitiveIDPS", "ps_5_0");
   }
 }
@@ -1931,5 +1933,6 @@ void D3D11Replay::PixelHistory::Release()
   SAFE_RELEASE(AllPassDepthState);
   SAFE_RELEASE(AllPassIncrDepthState);
   SAFE_RELEASE(StencIncrEqDepthState);
+  SAFE_RELEASE(StencilResolveCS);
   SAFE_RELEASE(PrimitiveIDPS);
 }

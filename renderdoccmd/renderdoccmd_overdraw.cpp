@@ -26,6 +26,7 @@
 #include "renderdoccmd.h"
 #include <app/renderdoc_app.h>
 #include <replay/renderdoc_replay.h>
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -40,8 +41,15 @@
 #include <vector>
 
 #ifdef _WIN32
+#include <direct.h>
 #include <windows.h>
+#else
+#include <errno.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #endif
+
+#include "stb/stb_image_write.h"
 
 // local std::string <-> rdcstr conversion
 static rdcstr conv_str(const std::string &s)
@@ -2049,6 +2057,850 @@ private:
 Command *CreateOverdrawSampleCommand()
 {
   return new OverdrawSampleCommand();
+}
+
+struct TransparentCounterRequest
+{
+  std::string capturePath;
+  std::string configPath;
+  std::string outputDir;
+};
+
+struct TransparentCounterTarget
+{
+  ResourceId id;
+  std::string resourceId;
+  std::string resourceIdDigits;
+  std::string name;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t msSamp = 1;
+  std::string format;
+};
+
+struct SkippedEvent
+{
+  uint32_t eventId = 0;
+  std::string reason;
+};
+
+struct TransparentCounterEventPlan
+{
+  rdcarray<uint32_t> eventIds;
+  uint32_t skippedNonDrawEvents = 0;
+  uint32_t skippedDrawEvents = 0;
+  std::vector<SkippedEvent> skippedEvents;
+};
+
+struct TransparentCounterImage
+{
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::vector<uint32_t> counters;
+};
+
+struct TransparentCounterStats
+{
+  double mean = 0.0;
+  uint32_t p50 = 0;
+  uint32_t p75 = 0;
+  uint32_t p90 = 0;
+  uint32_t p95 = 0;
+  uint32_t p99 = 0;
+  uint32_t max = 0;
+};
+
+static bool EnsureDirectoryExists(const std::string &dir)
+{
+  if(dir.empty())
+    return false;
+
+#ifdef _WIN32
+  DWORD attrs = GetFileAttributesA(dir.c_str());
+  if(attrs != INVALID_FILE_ATTRIBUTES)
+    return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+  std::string partial;
+  partial.reserve(dir.size());
+
+  for(size_t i = 0; i < dir.size(); i++)
+  {
+    partial.push_back(dir[i]);
+
+    bool atSeparator = dir[i] == '\\' || dir[i] == '/';
+    bool atDriveRoot = (i == 2 && dir[1] == ':');
+
+    if(!atSeparator && i + 1 != dir.size() && !atDriveRoot)
+      continue;
+
+    if(partial.size() == 2 && partial[1] == ':')
+      continue;
+
+    if(atSeparator && partial.size() == 3 && partial[1] == ':')
+      continue;
+
+    CreateDirectoryA(partial.c_str(), NULL);
+  }
+
+  return CreateDirectoryA(dir.c_str(), NULL) != 0 || GetLastError() == ERROR_ALREADY_EXISTS;
+#else
+  struct stat st = {};
+  if(stat(dir.c_str(), &st) == 0)
+    return S_ISDIR(st.st_mode);
+
+  std::string partial;
+  partial.reserve(dir.size());
+
+  for(size_t i = 0; i < dir.size(); i++)
+  {
+    partial.push_back(dir[i]);
+
+    if(dir[i] != '/' && i + 1 != dir.size())
+      continue;
+
+    if(partial == "/")
+      continue;
+
+    mkdir(partial.c_str(), 0777);
+  }
+
+  return mkdir(dir.c_str(), 0777) == 0 || errno == EEXIST;
+#endif
+}
+
+static std::string FormatDoubleJson(double value)
+{
+  char buf[64] = {};
+  snprintf(buf, sizeof(buf), "%.17g", value);
+  return std::string(buf);
+}
+
+static void WriteTransparentCounterStatusFile(const std::string &outputDir, const char *status,
+                                              const char *failedStep, const std::string &errorMsg,
+                                              const std::string &startedAt,
+                                              const std::string &finishedAt, uint64_t elapsedMs)
+{
+  std::ostringstream oss;
+  oss << "{\n";
+  oss << "  \"status\": \"" << status << "\"";
+
+  if(strcmp(status, "success") == 0)
+  {
+    oss << ",\n";
+    oss << "  \"metric\": \"transparent_overdraw_counter\",\n";
+    oss << "  \"heatmap_path\": \"heatmap.png\",\n";
+    oss << "  \"summary_path\": \"summary.json\",\n";
+    oss << "  \"started_at\": \"" << JsonEscape(startedAt) << "\",\n";
+    oss << "  \"finished_at\": \"" << JsonEscape(finishedAt) << "\",\n";
+    oss << "  \"elapsed_ms\": " << elapsedMs << "\n";
+  }
+  else
+  {
+    oss << ",\n";
+    oss << "  \"failed_step\": \"" << JsonEscape(failedStep ? failedStep : "") << "\",\n";
+    oss << "  \"error\": \"" << JsonEscape(errorMsg) << "\",\n";
+    oss << "  \"started_at\": \"" << JsonEscape(startedAt) << "\",\n";
+    oss << "  \"finished_at\": \"" << JsonEscape(finishedAt) << "\",\n";
+    oss << "  \"elapsed_ms\": " << elapsedMs << "\n";
+  }
+
+  oss << "}\n";
+  WriteFileContent(outputDir + "\\status.json", oss.str());
+}
+
+static bool LoadOverdrawConfigForCounter(const std::string &configPath, OverdrawConfig &cfg,
+                                         std::string &error)
+{
+  JsonValue configJson;
+  if(!ParseJsonFile(configPath, configJson, error))
+    return false;
+
+  try
+  {
+    cfg = ParseConfig(configJson);
+    return true;
+  }
+  catch(const std::runtime_error &e)
+  {
+    error = e.what();
+    return false;
+  }
+}
+
+static bool EventInIncludeRanges(const OverdrawConfig &cfg, uint32_t eventId)
+{
+  for(size_t i = 0; i < cfg.includeRanges.size(); i++)
+  {
+    if(eventId >= cfg.includeRanges[i].start && eventId <= cfg.includeRanges[i].end)
+      return true;
+  }
+
+  return false;
+}
+
+static bool EventInExcludeRanges(const OverdrawConfig &cfg, uint32_t eventId)
+{
+  for(size_t i = 0; i < cfg.excludeRanges.size(); i++)
+  {
+    if(eventId >= cfg.excludeRanges[i].start && eventId <= cfg.excludeRanges[i].end)
+      return true;
+  }
+
+  return false;
+}
+
+static const char *TransparentCounterColorBucket(uint32_t count)
+{
+  if(count >= 12)
+    return "12_plus";
+  if(count >= 10)
+    return "10_11";
+  if(count >= 8)
+    return "8_9";
+  if(count >= 5)
+    return "5_7";
+  if(count == 4)
+    return "4";
+  if(count == 3)
+    return "3";
+  if(count == 2)
+    return "2";
+  if(count == 1)
+    return "1";
+  return "0";
+}
+
+static std::array<uint8_t, 4> TransparentCounterColor(uint32_t count)
+{
+  if(count >= 12)
+    return {{255, 255, 255, 255}};
+  if(count >= 10)
+    return {{255, 96, 192, 255}};
+  if(count >= 8)
+    return {{255, 0, 255, 255}};
+  if(count >= 5)
+    return {{255, 0, 0, 255}};
+  if(count == 4)
+    return {{255, 220, 0, 255}};
+  if(count == 3)
+    return {{0, 220, 80, 255}};
+  if(count == 2)
+    return {{0, 220, 255, 255}};
+  if(count == 1)
+    return {{0, 64, 255, 255}};
+  return {{0, 0, 0, 255}};
+}
+
+static TransparentCounterStats ComputeTransparentCounterStats(const std::vector<uint32_t> &values)
+{
+  TransparentCounterStats stats;
+  if(values.empty())
+    return stats;
+
+  uint64_t sum = 0;
+  std::vector<uint32_t> sorted = values;
+  std::sort(sorted.begin(), sorted.end());
+
+  for(size_t i = 0; i < values.size(); i++)
+    sum += values[i];
+
+  stats.mean = double(sum) / double(values.size());
+  stats.p50 = NearestRankPercentile(sorted, 50.0);
+  stats.p75 = NearestRankPercentile(sorted, 75.0);
+  stats.p90 = NearestRankPercentile(sorted, 90.0);
+  stats.p95 = NearestRankPercentile(sorted, 95.0);
+  stats.p99 = NearestRankPercentile(sorted, 99.0);
+  stats.max = sorted.back();
+  return stats;
+}
+
+static bool WriteTransparentCounterHeatmap(const std::string &outputDir,
+                                           const TransparentCounterImage &image,
+                                           std::string &error)
+{
+  if(image.width == 0 || image.height == 0)
+  {
+    error = "Counter image has invalid dimensions";
+    return false;
+  }
+
+  if(image.counters.size() != size_t(image.width) * size_t(image.height))
+  {
+    error = "Counter image size does not match dimensions";
+    return false;
+  }
+
+  std::vector<uint8_t> rgba;
+  rgba.resize(image.counters.size() * 4);
+
+  for(size_t i = 0; i < image.counters.size(); i++)
+  {
+    std::array<uint8_t, 4> color = TransparentCounterColor(image.counters[i]);
+    rgba[i * 4 + 0] = color[0];
+    rgba[i * 4 + 1] = color[1];
+    rgba[i * 4 + 2] = color[2];
+    rgba[i * 4 + 3] = color[3];
+  }
+
+  std::string heatmapPath = outputDir + "\\heatmap.png";
+  int ret = stbi_write_png(heatmapPath.c_str(), (int)image.width, (int)image.height, 4,
+                           rgba.data(), (int)image.width * 4);
+  if(ret == 0)
+  {
+    error = "Failed to write heatmap PNG";
+    return false;
+  }
+
+  return true;
+}
+
+static bool WriteTransparentCounterSummary(const std::string &outputDir,
+                                           const TransparentCounterTarget &target,
+                                           const OverdrawConfig &cfg,
+                                           const TransparentCounterEventPlan &plan,
+                                           const TransparentCounterImage &image,
+                                           const std::string &capturePath,
+                                           const std::string &configPath)
+{
+  const uint64_t pixelCount = uint64_t(image.width) * uint64_t(image.height);
+  uint64_t nonzeroPixels = 0;
+
+  uint64_t bucket0 = 0;
+  uint64_t bucket1 = 0;
+  uint64_t bucket2 = 0;
+  uint64_t bucket3 = 0;
+  uint64_t bucket4 = 0;
+  uint64_t bucket5to7 = 0;
+  uint64_t bucket8to9 = 0;
+  uint64_t bucket10to11 = 0;
+  uint64_t bucket12Plus = 0;
+
+  std::vector<uint32_t> allValues;
+  std::vector<uint32_t> nonzeroValues;
+  allValues.reserve(image.counters.size());
+  nonzeroValues.reserve(image.counters.size());
+
+  for(size_t i = 0; i < image.counters.size(); i++)
+  {
+    const uint32_t count = image.counters[i];
+    allValues.push_back(count);
+
+    switch(count)
+    {
+      case 0: bucket0++; break;
+      case 1: bucket1++; break;
+      case 2: bucket2++; break;
+      case 3: bucket3++; break;
+      case 4: bucket4++; break;
+      default:
+      {
+        if(count >= 12)
+          bucket12Plus++;
+        else if(count >= 10)
+          bucket10to11++;
+        else if(count >= 8)
+          bucket8to9++;
+        else
+          bucket5to7++;
+        break;
+      }
+    }
+
+    if(count > 0)
+    {
+      nonzeroPixels++;
+      nonzeroValues.push_back(count);
+    }
+  }
+
+  TransparentCounterStats allStats = ComputeTransparentCounterStats(allValues);
+  TransparentCounterStats nonzeroStats = ComputeTransparentCounterStats(nonzeroValues);
+
+  std::string configSha256 = "unknown";
+  std::string configBytes;
+  if(ReadFileBytes(configPath, configBytes))
+    configSha256 = Sha256Hex(configBytes);
+
+  std::ostringstream oss;
+  oss << "{\n";
+  oss << "  \"metric\": \"transparent_overdraw_counter\",\n";
+  oss << "  \"metric_note\": \"Same heatmap color scale as sampled_pixel_history_overdraw, but "
+         "this is a full-resolution D3D11 transparent coverage counter for hotspot localization "
+         "only; it intentionally ignores original depth/stencil tests and is not "
+         "PixelHistory-equivalent.\",\n";
+  oss << "  \"color_scale\": \"same_as_sampled_pixel_history_overdraw\",\n";
+  oss << "  \"counter_rule\": \"Count one included transparent draw fragment when the replayed "
+         "draw reaches the synthetic counting DSV after original shader/scissor/sample-mask "
+         "behavior and would write the selected color target. Original depth/stencil tests are "
+         "intentionally ignored; do not weight by alpha or blend result.\",\n";
+  oss << "  \"target\": {\n";
+  oss << "    \"resource_id\": \"" << JsonEscape(target.resourceId) << "\",\n";
+  oss << "    \"resource_id_digits\": \"" << JsonEscape(target.resourceIdDigits) << "\",\n";
+  oss << "    \"name\": \"" << JsonEscape(target.name) << "\",\n";
+  oss << "    \"width\": " << target.width << ",\n";
+  oss << "    \"height\": " << target.height << ",\n";
+  oss << "    \"format\": \"" << JsonEscape(target.format) << "\",\n";
+  oss << "    \"ms_samp\": " << target.msSamp << "\n";
+  oss << "  },\n";
+  oss << "  \"include_ranges\": {";
+  for(size_t i = 0; i < cfg.includeRanges.size(); i++)
+  {
+    if(i > 0)
+      oss << ", ";
+    oss << "\"" << JsonEscape(cfg.includeRanges[i].name) << "\": [" << cfg.includeRanges[i].start
+        << ", " << cfg.includeRanges[i].end << "]";
+  }
+  oss << "},\n";
+  oss << "  \"exclude_ranges\": {";
+  for(size_t i = 0; i < cfg.excludeRanges.size(); i++)
+  {
+    if(i > 0)
+      oss << ", ";
+    oss << "\"" << JsonEscape(cfg.excludeRanges[i].name) << "\": [" << cfg.excludeRanges[i].start
+        << ", " << cfg.excludeRanges[i].end << "]";
+  }
+  oss << "},\n";
+  oss << "  \"event_filter\": {\n";
+  oss << "    \"range_source\": \"include_ranges_minus_exclude_ranges\",\n";
+  oss << "    \"counted_draw_events\": " << plan.eventIds.size() << ",\n";
+  oss << "    \"skipped_non_draw_events\": " << plan.skippedNonDrawEvents << ",\n";
+  oss << "    \"skipped_draw_events\": " << plan.skippedDrawEvents << ",\n";
+  oss << "    \"skipped_events\": [";
+  for(size_t i = 0; i < plan.skippedEvents.size(); i++)
+  {
+    if(i > 0)
+      oss << ", ";
+    oss << "{\"event_id\": " << plan.skippedEvents[i].eventId << ", \"reason\": \""
+        << JsonEscape(plan.skippedEvents[i].reason) << "\"}";
+  }
+  oss << "]\n";
+  oss << "  },\n";
+  oss << "  \"pixel_count\": " << pixelCount << ",\n";
+  oss << "  \"nonzero_pixels\": " << nonzeroPixels << ",\n";
+  oss << "  \"coverage_ratio\": "
+      << FormatDoubleJson(pixelCount == 0 ? 0.0 : double(nonzeroPixels) / double(pixelCount))
+      << ",\n";
+  oss << "  \"all_pixels\": {\n";
+  oss << "    \"mean\": " << FormatDoubleJson(allStats.mean) << ",\n";
+  oss << "    \"p50\": " << allStats.p50 << ",\n";
+  oss << "    \"p75\": " << allStats.p75 << ",\n";
+  oss << "    \"p90\": " << allStats.p90 << ",\n";
+  oss << "    \"p95\": " << allStats.p95 << ",\n";
+  oss << "    \"p99\": " << allStats.p99 << ",\n";
+  oss << "    \"max\": " << allStats.max << "\n";
+  oss << "  },\n";
+  oss << "  \"nonzero_pixels_stats\": {\n";
+  oss << "    \"mean\": " << FormatDoubleJson(nonzeroStats.mean) << ",\n";
+  oss << "    \"p50\": " << nonzeroStats.p50 << ",\n";
+  oss << "    \"p75\": " << nonzeroStats.p75 << ",\n";
+  oss << "    \"p90\": " << nonzeroStats.p90 << ",\n";
+  oss << "    \"p95\": " << nonzeroStats.p95 << ",\n";
+  oss << "    \"p99\": " << nonzeroStats.p99 << ",\n";
+  oss << "    \"max\": " << nonzeroStats.max << "\n";
+  oss << "  },\n";
+  oss << "  \"color_bucket_pixels\": {\n";
+  oss << "    \"0\": " << bucket0 << ",\n";
+  oss << "    \"1\": " << bucket1 << ",\n";
+  oss << "    \"2\": " << bucket2 << ",\n";
+  oss << "    \"3\": " << bucket3 << ",\n";
+  oss << "    \"4\": " << bucket4 << ",\n";
+  oss << "    \"5_7\": " << bucket5to7 << ",\n";
+  oss << "    \"8_9\": " << bucket8to9 << ",\n";
+  oss << "    \"10_11\": " << bucket10to11 << ",\n";
+  oss << "    \"12_plus\": " << bucket12Plus << "\n";
+  oss << "  },\n";
+  oss << "  \"heatmap_path\": \"heatmap.png\",\n";
+  oss << "  \"capture_path\": \"" << JsonEscape(capturePath) << "\",\n";
+  oss << "  \"config_path\": \"" << JsonEscape(configPath) << "\",\n";
+  oss << "  \"config_sha256\": \"" << JsonEscape(configSha256) << "\"\n";
+  oss << "}\n";
+
+  return WriteFileContent(outputDir + "\\summary.json", oss.str());
+}
+
+static bool BuildTransparentCounterEventPlan(IReplayController *renderer, const OverdrawConfig &cfg,
+                                             const TransparentCounterTarget &target,
+                                             TransparentCounterEventPlan &plan,
+                                             std::string &error)
+{
+  std::vector<const ActionDescription *> actions;
+  actions.reserve(4096);
+
+  std::vector<const rdcarray<ActionDescription> *> stack;
+  stack.push_back(&renderer->GetRootActions());
+
+  while(!stack.empty())
+  {
+    const rdcarray<ActionDescription> *current = stack.back();
+    stack.pop_back();
+
+    for(size_t i = 0; i < current->size(); i++)
+    {
+      const ActionDescription &action = (*current)[i];
+      if(action.eventId != 0 && !action.IsFakeMarker())
+        actions.push_back(&action);
+      if(!action.children.empty())
+        stack.push_back(&action.children);
+    }
+  }
+
+  std::sort(actions.begin(), actions.end(),
+            [](const ActionDescription *a, const ActionDescription *b) { return a->eventId < b->eventId; });
+
+  for(size_t i = 0; i < actions.size(); i++)
+  {
+    const ActionDescription &action = *actions[i];
+
+    if(!EventInIncludeRanges(cfg, action.eventId) || EventInExcludeRanges(cfg, action.eventId))
+      continue;
+
+    if(!(action.flags & ActionFlags::Drawcall))
+    {
+      plan.skippedNonDrawEvents++;
+
+      SkippedEvent skipped;
+      skipped.eventId = action.eventId;
+
+      if(action.flags & (ActionFlags::Copy | ActionFlags::Resolve))
+        skipped.reason = "copy_or_blit";
+      else if(action.flags & ActionFlags::Clear)
+        skipped.reason = "clear";
+      else if(action.flags & (ActionFlags::Dispatch | ActionFlags::MeshDispatch | ActionFlags::DispatchRay))
+        skipped.reason = "dispatch";
+      else
+        skipped.reason = "non_draw";
+
+      plan.skippedEvents.push_back(skipped);
+      continue;
+    }
+
+    renderer->SetFrameEvent(action.eventId, true);
+    const D3D11Pipe::State *pipe = renderer->GetD3D11PipelineState();
+    if(pipe == NULL)
+    {
+      error = "D3D11 pipeline state is unavailable while building the transparent overdraw event plan";
+      return false;
+    }
+
+    const D3D11Pipe::OutputMerger &om = pipe->outputMerger;
+    int rtIndex = -1;
+    for(size_t rt = 0; rt < om.renderTargets.size(); rt++)
+    {
+      if(om.renderTargets[rt].resource == target.id)
+      {
+        rtIndex = (int)rt;
+        break;
+      }
+    }
+
+    if(rtIndex < 0)
+    {
+      plan.skippedDrawEvents++;
+      plan.skippedEvents.push_back({action.eventId, "target_mismatch"});
+      continue;
+    }
+
+    size_t blendIndex = om.blendState.independentBlend ? (size_t)rtIndex : 0;
+    if(blendIndex >= om.blendState.blends.size())
+      blendIndex = om.blendState.blends.empty() ? SIZE_MAX : 0;
+
+    if(blendIndex == SIZE_MAX || om.blendState.blends[blendIndex].writeMask == 0)
+    {
+      plan.skippedDrawEvents++;
+      plan.skippedEvents.push_back({action.eventId, "target_color_write_disabled"});
+      continue;
+    }
+
+    plan.eventIds.push_back(action.eventId);
+  }
+
+  return true;
+}
+
+struct TransparentOverdrawCounterCommand : public Command
+{
+private:
+  std::string capturePath;
+  std::string configPath;
+  std::string outputDir;
+
+public:
+  virtual void AddOptions(cmdline::parser &parser)
+  {
+    parser.add<std::string>("capture", 0, "Path to the .rdc capture file", true);
+    parser.add<std::string>("config", 0,
+                            "Path to an overdraw-discover-dual generated config JSON", true);
+    parser.add<std::string>("output-dir", 0,
+                            "Directory for heatmap.png, summary.json, and status.json", true);
+    parser.stop_at_rest(true);
+  }
+
+  virtual const char *Description()
+  {
+    return "Render a full-resolution transparent overdraw heatmap for one discovered target.";
+  }
+  virtual bool IsInternalOnly() { return false; }
+  virtual bool IsCaptureCommand() { return false; }
+  virtual bool HandlesUsageManually() { return false; }
+
+  virtual bool Parse(cmdline::parser &parser, GlobalEnvironment &)
+  {
+    capturePath = parser.get<std::string>("capture");
+    configPath = parser.get<std::string>("config");
+    outputDir = parser.get<std::string>("output-dir");
+    return true;
+  }
+
+  virtual int Execute(const CaptureOptions &)
+  {
+    time_t startedTime = time(NULL);
+    std::string startedAt = FormatTimestamp(startedTime);
+
+    TransparentCounterRequest req;
+    req.capturePath = capturePath;
+    req.configPath = configPath;
+    req.outputDir = outputDir;
+
+    if(!EnsureDirectoryExists(req.outputDir))
+    {
+      std::cerr << "Error: failed to create output directory '" << req.outputDir << "'." << std::endl;
+      return 1;
+    }
+
+    OverdrawConfig cfg;
+    std::string error;
+    if(!LoadOverdrawConfigForCounter(req.configPath, cfg, error))
+    {
+      std::cerr << "Error loading config: " << error << std::endl;
+      time_t finishedTime = time(NULL);
+      WriteTransparentCounterStatusFile(req.outputDir, "failed", "load_config", error, startedAt,
+                                        FormatTimestamp(finishedTime),
+                                        uint64_t(finishedTime - startedTime) * 1000);
+      return 1;
+    }
+
+    ICaptureFile *file = RENDERDOC_OpenCaptureFile();
+    ResultDetails res = file->OpenFile(conv_str(req.capturePath), "rdc", NULL);
+    if(res.code != ResultCode::Succeeded)
+    {
+      std::string msg = "Cannot open capture file: " + req.capturePath + " (" + conv_str(res.Message()) + ")";
+      std::cerr << "Error: " << msg << std::endl;
+      file->Shutdown();
+
+      time_t finishedTime = time(NULL);
+      WriteTransparentCounterStatusFile(req.outputDir, "failed", "open_capture", msg, startedAt,
+                                        FormatTimestamp(finishedTime),
+                                        uint64_t(finishedTime - startedTime) * 1000);
+      return 1;
+    }
+
+    IReplayController *renderer = NULL;
+    ResultDetails openRes = {};
+    rdctie(openRes, renderer) = file->OpenCapture(ReplayOptions(), NULL);
+    file->Shutdown();
+
+    if(!openRes.OK())
+    {
+      std::string msg = conv_str(openRes.Message());
+      std::cerr << "Error: " << msg << std::endl;
+
+      time_t finishedTime = time(NULL);
+      WriteTransparentCounterStatusFile(req.outputDir, "failed", "open_capture_replay", msg,
+                                        startedAt, FormatTimestamp(finishedTime),
+                                        uint64_t(finishedTime - startedTime) * 1000);
+      return 1;
+    }
+
+    APIProperties apiProps = renderer->GetAPIProperties();
+    if(apiProps.pipelineType != GraphicsAPI::D3D11)
+    {
+      std::string msg = "transparent-overdraw-counter MVP supports D3D11 captures only";
+      renderer->Shutdown();
+
+      time_t finishedTime = time(NULL);
+      WriteTransparentCounterStatusFile(req.outputDir, "unsupported", "validate_capture", msg,
+                                        startedAt, FormatTimestamp(finishedTime),
+                                        uint64_t(finishedTime - startedTime) * 1000);
+      return 1;
+    }
+
+    TransparentCounterTarget target;
+    {
+      const rdcarray<TextureDescription> &textures = renderer->GetTextures();
+      const rdcarray<ResourceDescription> &resources = renderer->GetResources();
+
+      bool found = false;
+      for(size_t i = 0; i < textures.size(); i++)
+      {
+        if(ResourceIdToUint64(textures[i].resourceId) != cfg.targetResourceIdValue)
+          continue;
+
+        target.id = textures[i].resourceId;
+        target.resourceId = ResourceIdToString(textures[i].resourceId);
+        target.resourceIdDigits = ResourceIdDigitsString(textures[i].resourceId);
+        target.width = textures[i].width;
+        target.height = textures[i].height;
+        target.msSamp = textures[i].msSamp;
+        target.format = conv_str(textures[i].format.Name());
+        found = true;
+        break;
+      }
+
+      if(found)
+      {
+        for(size_t i = 0; i < resources.size(); i++)
+        {
+          if(resources[i].resourceId == target.id)
+          {
+            target.name = conv_str(resources[i].name);
+            break;
+          }
+        }
+      }
+
+      if(!found)
+      {
+        renderer->Shutdown();
+        time_t finishedTime = time(NULL);
+        WriteTransparentCounterStatusFile(
+            req.outputDir, "failed", "resolve_target_texture",
+            "Target resource id not found: " + std::to_string(cfg.targetResourceIdValue), startedAt,
+            FormatTimestamp(finishedTime), uint64_t(finishedTime - startedTime) * 1000);
+        return 1;
+      }
+
+      if(target.width != cfg.targetWidth || target.height != cfg.targetHeight)
+      {
+        renderer->Shutdown();
+        time_t finishedTime = time(NULL);
+        WriteTransparentCounterStatusFile(req.outputDir, "failed", "validate_target",
+                                          "Target size does not match config", startedAt,
+                                          FormatTimestamp(finishedTime),
+                                          uint64_t(finishedTime - startedTime) * 1000);
+        return 1;
+      }
+
+      if(target.msSamp != 1)
+      {
+        renderer->Shutdown();
+        time_t finishedTime = time(NULL);
+        WriteTransparentCounterStatusFile(
+            req.outputDir, "unsupported", "validate_target",
+            "transparent-overdraw-counter MVP does not support MSAA targets", startedAt,
+            FormatTimestamp(finishedTime), uint64_t(finishedTime - startedTime) * 1000);
+        return 1;
+      }
+
+      if(!cfg.targetNameContains.empty() &&
+         target.name.find(cfg.targetNameContains) == std::string::npos)
+      {
+        renderer->Shutdown();
+        time_t finishedTime = time(NULL);
+        WriteTransparentCounterStatusFile(
+            req.outputDir, "failed", "validate_target",
+            "Texture name does not contain '" + cfg.targetNameContains + "'", startedAt,
+            FormatTimestamp(finishedTime), uint64_t(finishedTime - startedTime) * 1000);
+        return 1;
+      }
+
+      if(!cfg.formatContains.empty() &&
+         target.format.find(cfg.formatContains) == std::string::npos)
+      {
+        renderer->Shutdown();
+        time_t finishedTime = time(NULL);
+        WriteTransparentCounterStatusFile(
+            req.outputDir, "failed", "validate_target",
+            "Texture format does not contain '" + cfg.formatContains + "'", startedAt,
+            FormatTimestamp(finishedTime), uint64_t(finishedTime - startedTime) * 1000);
+        return 1;
+      }
+    }
+
+    TransparentCounterEventPlan plan;
+    if(!BuildTransparentCounterEventPlan(renderer, cfg, target, plan, error))
+    {
+      renderer->Shutdown();
+      time_t finishedTime = time(NULL);
+      WriteTransparentCounterStatusFile(req.outputDir, "failed", "build_event_plan", error,
+                                        startedAt, FormatTimestamp(finishedTime),
+                                        uint64_t(finishedTime - startedTime) * 1000);
+      return 1;
+    }
+
+    ResultDetails counterRes = {};
+    rdcarray<uint32_t> counterValues;
+    rdctie(counterRes, counterValues) =
+        renderer->RenderTransparentOverdrawCounter(target.id, plan.eventIds);
+
+    if(!counterRes.OK())
+    {
+      const char *status = (counterRes.code == ResultCode::APIUnsupported ||
+                            counterRes.code == ResultCode::APIHardwareUnsupported)
+                               ? "unsupported"
+                               : "failed";
+      renderer->Shutdown();
+      time_t finishedTime = time(NULL);
+      WriteTransparentCounterStatusFile(req.outputDir, status, "render_counter",
+                                        conv_str(counterRes.Message()), startedAt,
+                                        FormatTimestamp(finishedTime),
+                                        uint64_t(finishedTime - startedTime) * 1000);
+      return 1;
+    }
+
+    TransparentCounterImage image;
+    image.width = target.width;
+    image.height = target.height;
+    image.counters.assign(counterValues.begin(), counterValues.end());
+
+    if(image.counters.size() != size_t(image.width) * size_t(image.height))
+    {
+      renderer->Shutdown();
+      time_t finishedTime = time(NULL);
+      WriteTransparentCounterStatusFile(req.outputDir, "failed", "validate_counter_image",
+                                        "Counter image size does not match target dimensions",
+                                        startedAt, FormatTimestamp(finishedTime),
+                                        uint64_t(finishedTime - startedTime) * 1000);
+      return 1;
+    }
+
+    if(!WriteTransparentCounterHeatmap(req.outputDir, image, error))
+    {
+      renderer->Shutdown();
+      time_t finishedTime = time(NULL);
+      WriteTransparentCounterStatusFile(req.outputDir, "failed", "write_heatmap", error,
+                                        startedAt, FormatTimestamp(finishedTime),
+                                        uint64_t(finishedTime - startedTime) * 1000);
+      return 1;
+    }
+
+    if(!WriteTransparentCounterSummary(req.outputDir, target, cfg, plan, image, req.capturePath,
+                                       req.configPath))
+    {
+      renderer->Shutdown();
+      time_t finishedTime = time(NULL);
+      WriteTransparentCounterStatusFile(req.outputDir, "failed", "write_summary",
+                                        "Failed to write summary.json", startedAt,
+                                        FormatTimestamp(finishedTime),
+                                        uint64_t(finishedTime - startedTime) * 1000);
+      return 1;
+    }
+
+    renderer->Shutdown();
+
+    time_t finishedTime = time(NULL);
+    WriteTransparentCounterStatusFile(req.outputDir, "success", NULL, "", startedAt,
+                                      FormatTimestamp(finishedTime),
+                                      uint64_t(finishedTime - startedTime) * 1000);
+
+    std::cout << "Transparent overdraw counter complete. Output written to " << req.outputDir
+              << std::endl;
+    return 0;
+  }
+};
+
+Command *CreateTransparentOverdrawCounterCommand()
+{
+  return new TransparentOverdrawCounterCommand();
 }
 
 // ---------------------------------------------------------------------------

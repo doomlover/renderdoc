@@ -300,6 +300,8 @@ public:
 
   ResourceId RenderOverlay(ResourceId texid, FloatVector clearCol, DebugOverlay overlay,
                            uint32_t eventId, const rdcarray<uint32_t> &passEvents);
+  rdcpair<ResultDetails, rdcarray<uint32_t>> RenderTransparentOverdrawCounter(
+      ResourceId target, const rdcarray<uint32_t> &eventIds);
 
   void SetCustomShaderIncludes(const rdcarray<rdcstr> &directories);
   void BuildCustomShader(ShaderEncoding sourceEncoding, const bytebuf &source, const rdcstr &entry,
@@ -543,6 +545,7 @@ private:
     ID3D11DepthStencilState *AllPassDepthState = NULL;
     ID3D11DepthStencilState *AllPassIncrDepthState = NULL;
     ID3D11DepthStencilState *StencIncrEqDepthState = NULL;
+    ID3D11ComputeShader *StencilResolveCS = NULL;
     ID3D11PixelShader *PrimitiveIDPS = NULL;
   } m_PixelHistory;
 

@@ -29,3 +29,4 @@
 Command *CreateOverdrawSampleCommand();
 Command *CreateOverdrawDiscoverCommand();
 Command *CreateOverdrawDiscoverDualCommand();
+Command *CreateTransparentOverdrawCounterCommand();

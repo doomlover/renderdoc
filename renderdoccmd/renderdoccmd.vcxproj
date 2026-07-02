@@ -187,6 +187,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="..\renderdoc\3rdparty\miniz\miniz.c" />
+    <ClCompile Include="..\renderdoc\3rdparty\stb\stb_impl.c" />
     <ClCompile Include="renderdoccmd.cpp" />
     <ClCompile Include="renderdoccmd_android.cpp">
       <ExcludedFromBuild>true</ExcludedFromBuild>

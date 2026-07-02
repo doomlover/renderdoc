@@ -1578,6 +1578,7 @@ int renderdoccmd(GlobalEnvironment &env, std::vector<std::string> &argv)
     add_command("overdraw-sample", CreateOverdrawSampleCommand());
     add_command("overdraw-discover", CreateOverdrawDiscoverCommand());
     add_command("overdraw-discover-dual", CreateOverdrawDiscoverDualCommand());
+    add_command("transparent-overdraw-counter", CreateTransparentOverdrawCounterCommand());
 #endif    // !defined(RDOC_SELFCAPTURE_LIMITEDAPI)
 
     if(argv.size() <= 1)

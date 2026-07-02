@@ -229,6 +229,8 @@ public:
   bytebuf GetTextureData(ResourceId buff, const Subresource &sub);
 
   ResultDetails SaveTexture(const TextureSave &saveData, const rdcstr &path);
+  rdcpair<ResultDetails, rdcarray<uint32_t>> RenderTransparentOverdrawCounter(
+      ResourceId target, const rdcarray<uint32_t> &eventIds);
 
   rdcarray<ShaderVariable> GetCBufferVariableContents(ResourceId pipeline, ResourceId shader,
                                                       ShaderStage stage, const rdcstr &entryPoint,
