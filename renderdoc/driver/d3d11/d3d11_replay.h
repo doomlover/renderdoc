@@ -301,7 +301,8 @@ public:
   ResourceId RenderOverlay(ResourceId texid, FloatVector clearCol, DebugOverlay overlay,
                            uint32_t eventId, const rdcarray<uint32_t> &passEvents);
   rdcpair<ResultDetails, rdcarray<uint32_t>> RenderTransparentOverdrawCounter(
-      ResourceId target, const rdcarray<uint32_t> &eventIds);
+      ResourceId target, const rdcarray<uint32_t> &eventIds, bool honorDepth,
+      TransparentOverdrawCounterDetails &details);
 
   void SetCustomShaderIncludes(const rdcarray<rdcstr> &directories);
   void BuildCustomShader(ShaderEncoding sourceEncoding, const bytebuf &source, const rdcstr &entry,

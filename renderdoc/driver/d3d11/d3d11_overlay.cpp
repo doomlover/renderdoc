@@ -38,10 +38,81 @@
 
 #include "data/hlsl/hlsl_cbuffers.h"
 #include "api/replay/common_pipestate.h"
+#include <map>
+
+static const char *TransparentDepthPreflight(
+    bool depthEnabled, ID3D11DepthStencilView *originalDSV, WrappedID3D11Device *device,
+    const D3D11_TEXTURE2D_DESC &syntheticDesc, ID3D11Texture2D *&originalTexture)
+{
+  originalTexture = NULL;
+
+  if(!depthEnabled)
+    return "depth_disabled";
+
+  if(originalDSV == NULL)
+    return "missing_dsv";
+
+  D3D11_DEPTH_STENCIL_VIEW_DESC originalViewDesc = {};
+  originalDSV->GetDesc(&originalViewDesc);
+  if(originalViewDesc.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D)
+    return "unsupported_dsv_dimension";
+
+  ID3D11Resource *originalResource = NULL;
+  originalDSV->GetResource(&originalResource);
+  if(originalResource == NULL)
+    return "unsupported_resource_format";
+
+  HRESULT hr = originalResource->QueryInterface(__uuidof(ID3D11Texture2D),
+                                                (void **)&originalTexture);
+  SAFE_RELEASE(originalResource);
+  if(FAILED(hr) || originalTexture == NULL)
+    return "unsupported_resource_format";
+
+  D3D11_TEXTURE2D_DESC originalDesc = {};
+  originalTexture->GetDesc(&originalDesc);
+  if(originalDesc.Format != DXGI_FORMAT_R32G8X24_TYPELESS ||
+     originalViewDesc.Format != DXGI_FORMAT_D32_FLOAT_S8X24_UINT)
+  {
+    SAFE_RELEASE(originalTexture);
+    return "unsupported_resource_format";
+  }
+
+  if(originalViewDesc.Texture2D.MipSlice != 0 || originalDesc.MipLevels != 1 ||
+     originalDesc.ArraySize != 1 || syntheticDesc.ArraySize != 1)
+  {
+    SAFE_RELEASE(originalTexture);
+    return "subresource_mismatch";
+  }
+
+  if(originalDesc.SampleDesc.Count != syntheticDesc.SampleDesc.Count ||
+     originalDesc.SampleDesc.Quality != syntheticDesc.SampleDesc.Quality)
+  {
+    SAFE_RELEASE(originalTexture);
+    return "sample_mismatch";
+  }
+
+  if(originalDesc.Width != syntheticDesc.Width || originalDesc.Height != syntheticDesc.Height)
+  {
+    SAFE_RELEASE(originalTexture);
+    return "size_mismatch";
+  }
+
+  if(device->GetFeatureLevel() < D3D_FEATURE_LEVEL_10_1)
+  {
+    SAFE_RELEASE(originalTexture);
+    return "unsupported_copy_capability";
+  }
+
+  return NULL;
+}
 
 rdcpair<ResultDetails, rdcarray<uint32_t>> D3D11Replay::RenderTransparentOverdrawCounter(
-    ResourceId target, const rdcarray<uint32_t> &eventIds)
+    ResourceId target, const rdcarray<uint32_t> &eventIds, bool honorDepth,
+    TransparentOverdrawCounterDetails &details)
 {
+  details = {};
+  details.honorDepthRequested = honorDepth;
+
   rdcarray<uint32_t> counters;
   auto fail = [](ResultCode code, const rdcstr &message) {
     RDCERR("%s", message.c_str());
@@ -53,8 +124,9 @@ rdcpair<ResultDetails, rdcarray<uint32_t>> D3D11Replay::RenderTransparentOverdra
   if(eventIds.empty())
     return make_rdcpair(success, counters);
 
-  TextureShaderDetails details = GetDebugManager()->GetShaderDetails(target, CompType::UInt, true);
-  if(details.texFmt == DXGI_FORMAT_UNKNOWN)
+  TextureShaderDetails targetDetails =
+      GetDebugManager()->GetShaderDetails(target, CompType::UInt, true);
+  if(targetDetails.texFmt == DXGI_FORMAT_UNKNOWN)
   {
     return fail(ResultCode::InvalidParameter,
                 StringFormat::Fmt("Couldn't resolve target texture %s for transparent overdraw "
@@ -62,14 +134,14 @@ rdcpair<ResultDetails, rdcarray<uint32_t>> D3D11Replay::RenderTransparentOverdra
                                   ToStr(target).c_str()));
   }
 
-  if(details.sampleCount > 1)
+  if(targetDetails.sampleCount > 1)
   {
     return fail(ResultCode::APIHardwareUnsupported,
                 "transparent-overdraw-counter MVP does not support MSAA targets");
   }
 
-  const uint32_t width = details.texWidth;
-  const uint32_t height = details.texHeight;
+  const uint32_t width = targetDetails.texWidth;
+  const uint32_t height = targetDetails.texHeight;
   if(width == 0 || height == 0)
   {
     return fail(ResultCode::InvalidParameter,
@@ -212,6 +284,8 @@ rdcpair<ResultDetails, rdcarray<uint32_t>> D3D11Replay::RenderTransparentOverdra
   UINT clearVals[4] = {};
   m_pImmediateContext->ClearUnorderedAccessViewUint(counterUAV, clearVals);
 
+  std::map<rdcstr, uint32_t> fallbackReasonCounts;
+
   for(size_t i = 0; i < eventIds.size(); i++)
   {
     uint32_t eventId = eventIds[i];
@@ -225,13 +299,6 @@ rdcpair<ResultDetails, rdcarray<uint32_t>> D3D11Replay::RenderTransparentOverdra
     // state, so those checks are not repeated. Blend factor/sampleMask are
     // read from the live D3D11RenderState below.
     //
-    // The original depth/stencil state is intentionally not consulted: the
-    // counter rebinds its own freshly-cleared depth/stencil view
-    // (shaddepthOutputDSV) and its own depth/stencil state (countDS: depth
-    // disabled, depth-write zero, stencil INCR_SAT on pass) before
-    // eReplay_OnlyDraw, so the event's original depth/stencil configuration
-    // cannot affect the count. Counting all passing fragments regardless of
-    // original depth/stencil is the intended hotspot-localization behavior.
     D3D11RenderState *rs = m_pImmediateContext->GetCurrentPipelineState();
     if(rs == NULL)
     {
@@ -291,10 +358,63 @@ rdcpair<ResultDetails, rdcarray<uint32_t>> D3D11Replay::RenderTransparentOverdra
                             rs->OM.BlendFactor[2], rs->OM.BlendFactor[3]};
     m_pImmediateContext->OMSetBlendState(m_PixelHistory.NopBlendState, blendFactor, sampleMask);
 
+    bool honoredDepth = false;
+    D3D11_COMPARISON_FUNC originalDepthFunc = D3D11_COMPARISON_LESS;
+    const char *fallbackReason = NULL;
+    ID3D11DepthStencilView *originalDSV = NULL;
+    ID3D11Texture2D *originalDepthTexture = NULL;
+
+    if(honorDepth)
+    {
+      ID3D11DepthStencilState *originalDS = NULL;
+      UINT originalStencilRef = 0;
+      m_pImmediateContext->OMGetDepthStencilState(&originalDS, &originalStencilRef);
+      if(originalDS != NULL)
+      {
+        D3D11_DEPTH_STENCIL_DESC originalDSDesc = {};
+        originalDS->GetDesc(&originalDSDesc);
+        originalDepthFunc = originalDSDesc.DepthFunc;
+        bool originalDepthEnabled = originalDSDesc.DepthEnable != FALSE;
+        SAFE_RELEASE(originalDS);
+
+        m_pImmediateContext->OMGetRenderTargets(0, NULL, &originalDSV);
+        D3D11_TEXTURE2D_DESC syntheticDesc = {};
+        shaddepthOutput->GetDesc(&syntheticDesc);
+        fallbackReason = TransparentDepthPreflight(originalDepthEnabled, originalDSV, m_pDevice,
+                                                    syntheticDesc, originalDepthTexture);
+      }
+      else
+      {
+        m_pImmediateContext->OMGetRenderTargets(0, NULL, &originalDSV);
+        D3D11_TEXTURE2D_DESC syntheticDesc = {};
+        shaddepthOutput->GetDesc(&syntheticDesc);
+        fallbackReason = TransparentDepthPreflight(TRUE, originalDSV, m_pDevice, syntheticDesc,
+                                                    originalDepthTexture);
+      }
+
+      if(fallbackReason == NULL)
+      {
+        m_pImmediateContext->CopyResource(shaddepthOutput, originalDepthTexture);
+        honoredDepth = true;
+        details.honoredEvents++;
+      }
+      else
+      {
+        rdcstr reason(fallbackReason);
+        if(fallbackReasonCounts[reason] == 0)
+          RDCWARN("Transparent overdraw honor-depth fallback: %s", fallbackReason);
+        fallbackReasonCounts[reason]++;
+        details.fallbackEvents++;
+      }
+
+      SAFE_RELEASE(originalDepthTexture);
+      SAFE_RELEASE(originalDSV);
+    }
+
     D3D11_DEPTH_STENCIL_DESC dsDesc = {
-        FALSE,
+        honoredDepth ? TRUE : FALSE,
         D3D11_DEPTH_WRITE_MASK_ZERO,
-        D3D11_COMPARISON_ALWAYS,
+        honoredDepth ? originalDepthFunc : D3D11_COMPARISON_ALWAYS,
         TRUE,
         0xff,
         0xff,
@@ -323,7 +443,9 @@ rdcpair<ResultDetails, rdcarray<uint32_t>> D3D11Replay::RenderTransparentOverdra
     }
 
     m_pImmediateContext->ClearDepthStencilView(
-        shaddepthOutputDSV, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+        shaddepthOutputDSV, honoredDepth ? D3D11_CLEAR_STENCIL
+                                        : D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL,
+        1.0f, 0);
     m_pImmediateContext->OMSetDepthStencilState(countDS, 0);
     SAFE_RELEASE(countDS);
     m_pImmediateContext->OMSetRenderTargets(0, NULL, shaddepthOutputDSV);
@@ -414,6 +536,9 @@ rdcpair<ResultDetails, rdcarray<uint32_t>> D3D11Replay::RenderTransparentOverdra
   SAFE_RELEASE(counterReadback);
   SAFE_RELEASE(counterUAV);
   SAFE_RELEASE(counterTex);
+
+  for(const auto &reason : fallbackReasonCounts)
+    details.fallbackReasons.push_back({reason.first, reason.second});
 
   return make_rdcpair(success, counters);
 }

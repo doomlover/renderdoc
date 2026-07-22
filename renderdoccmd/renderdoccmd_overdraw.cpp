@@ -2168,6 +2168,20 @@ static bool EnsureDirectoryExists(const std::string &dir)
 #endif
 }
 
+static std::string TransparentCounterSha256(const std::vector<uint32_t> &counters)
+{
+  std::string bytes;
+  bytes.reserve(counters.size() * sizeof(uint32_t));
+  for(uint32_t value : counters)
+  {
+    bytes.push_back(char(value & 0xff));
+    bytes.push_back(char((value >> 8) & 0xff));
+    bytes.push_back(char((value >> 16) & 0xff));
+    bytes.push_back(char((value >> 24) & 0xff));
+  }
+  return Sha256Hex(bytes);
+}
+
 static std::string FormatDoubleJson(double value)
 {
   char buf[64] = {};
@@ -2359,6 +2373,7 @@ static bool WriteTransparentCounterSummary(const std::string &outputDir,
                                            const OverdrawConfig &cfg,
                                            const TransparentCounterEventPlan &plan,
                                            const TransparentCounterImage &image,
+                                           const TransparentOverdrawCounterDetails &details,
                                            const std::string &capturePath,
                                            const std::string &configPath)
 {
@@ -2421,18 +2436,66 @@ static bool WriteTransparentCounterSummary(const std::string &outputDir,
   if(ReadFileBytes(configPath, configBytes))
     configSha256 = Sha256Hex(configBytes);
 
+  const bool honorDepth = details.honorDepthRequested;
+  const char *depthTestMode = "disabled";
+  if(honorDepth)
+  {
+    if(details.honoredEvents == 0 && details.fallbackEvents == 0)
+      depthTestMode = "empty";
+    else if(details.honoredEvents > 0 && details.fallbackEvents == 0)
+      depthTestMode = "honored";
+    else if(details.honoredEvents == 0 && details.fallbackEvents > 0)
+      depthTestMode = "fallback";
+    else
+      depthTestMode = "mixed";
+  }
+
+  const char *metricNote = honorDepth
+                               ? "Same heatmap color scale as sampled_pixel_history_overdraw, but "
+                                 "this is a full-resolution D3D11 transparent coverage counter "
+                                 "for hotspot localization only; strict direct-copy depth forms "
+                                 "honor the original depth test and other events fall back per "
+                                 "event, so it is not PixelHistory-equivalent."
+                               : "Same heatmap color scale as sampled_pixel_history_overdraw, but "
+                                 "this is a full-resolution D3D11 transparent coverage counter "
+                                 "for hotspot localization only; it intentionally ignores "
+                                 "original depth/stencil tests and is not PixelHistory-equivalent.";
+  const char *counterRule = honorDepth
+                                ? "Count one included transparent draw fragment when the replayed "
+                                  "draw reaches the synthetic counting DSV after original "
+                                  "shader/scissor/sample-mask behavior and, when supported for the "
+                                  "event, the original depth test, and would write the selected "
+                                  "color target. Stencil test is overridden to always-pass with "
+                                  "INCR_SAT for counting. Depth write is always disabled. "
+                                  "Unsupported depth-resource cases fall back to the legacy "
+                                  "depth-disabled counting path."
+                                : "Count one included transparent draw fragment when the replayed "
+                                  "draw reaches the synthetic counting DSV after original "
+                                  "shader/scissor/sample-mask behavior and would write the "
+                                  "selected color target. Original depth/stencil tests are "
+                                  "intentionally ignored; do not weight by alpha or blend result.";
+
   std::ostringstream oss;
   oss << "{\n";
   oss << "  \"metric\": \"transparent_overdraw_counter\",\n";
-  oss << "  \"metric_note\": \"Same heatmap color scale as sampled_pixel_history_overdraw, but "
-         "this is a full-resolution D3D11 transparent coverage counter for hotspot localization "
-         "only; it intentionally ignores original depth/stencil tests and is not "
-         "PixelHistory-equivalent.\",\n";
+  oss << "  \"metric_note\": \"" << JsonEscape(metricNote) << "\",\n";
   oss << "  \"color_scale\": \"same_as_sampled_pixel_history_overdraw\",\n";
-  oss << "  \"counter_rule\": \"Count one included transparent draw fragment when the replayed "
-         "draw reaches the synthetic counting DSV after original shader/scissor/sample-mask "
-         "behavior and would write the selected color target. Original depth/stencil tests are "
-         "intentionally ignored; do not weight by alpha or blend result.\",\n";
+  oss << "  \"counter_rule\": \"" << JsonEscape(counterRule) << "\",\n";
+  oss << "  \"honor_depth_test\": " << (honorDepth ? "true" : "false") << ",\n";
+  oss << "  \"honor_depth_test_requested\": " << (honorDepth ? "true" : "false") << ",\n";
+  oss << "  \"depth_test_mode\": \"" << depthTestMode << "\",\n";
+  oss << "  \"depth_test_honored_events\": " << details.honoredEvents << ",\n";
+  oss << "  \"depth_test_fallback_events\": " << details.fallbackEvents << ",\n";
+  oss << "  \"depth_test_fallback_reasons\": {";
+  for(size_t i = 0; i < details.fallbackReasons.size(); i++)
+  {
+    if(i > 0)
+      oss << ", ";
+    oss << "\"" << JsonEscape(conv_str(details.fallbackReasons[i].first)) << "\": "
+        << details.fallbackReasons[i].second;
+  }
+  oss << "},\n";
+  oss << "  \"counter_sha256\": \"" << TransparentCounterSha256(image.counters) << "\",\n";
   oss << "  \"target\": {\n";
   oss << "    \"resource_id\": \"" << JsonEscape(target.resourceId) << "\",\n";
   oss << "    \"resource_id_digits\": \"" << JsonEscape(target.resourceIdDigits) << "\",\n";
@@ -2623,6 +2686,7 @@ private:
   std::string capturePath;
   std::string configPath;
   std::string outputDir;
+  bool honorDepth = false;
 
 public:
   virtual void AddOptions(cmdline::parser &parser)
@@ -2632,6 +2696,8 @@ public:
                             "Path to an overdraw-discover-dual generated config JSON", true);
     parser.add<std::string>("output-dir", 0,
                             "Directory for heatmap.png, summary.json, and status.json", true);
+    parser.add("honor-depth", 0,
+               "Honor original depth testing when supported; fall back per event otherwise");
     parser.stop_at_rest(true);
   }
 
@@ -2648,6 +2714,7 @@ public:
     capturePath = parser.get<std::string>("capture");
     configPath = parser.get<std::string>("config");
     outputDir = parser.get<std::string>("output-dir");
+    honorDepth = parser.exist("honor-depth");
     return true;
   }
 
@@ -2829,8 +2896,10 @@ public:
 
     ResultDetails counterRes = {};
     rdcarray<uint32_t> counterValues;
+    TransparentOverdrawCounterDetails counterDetails = {};
     rdctie(counterRes, counterValues) =
-        renderer->RenderTransparentOverdrawCounter(target.id, plan.eventIds);
+        renderer->RenderTransparentOverdrawCounter(target.id, plan.eventIds, honorDepth,
+                                                   counterDetails);
 
     if(!counterRes.OK())
     {
@@ -2873,8 +2942,8 @@ public:
       return 1;
     }
 
-    if(!WriteTransparentCounterSummary(req.outputDir, target, cfg, plan, image, req.capturePath,
-                                       req.configPath))
+    if(!WriteTransparentCounterSummary(req.outputDir, target, cfg, plan, image, counterDetails,
+                                       req.capturePath, req.configPath))
     {
       renderer->Shutdown();
       time_t finishedTime = time(NULL);

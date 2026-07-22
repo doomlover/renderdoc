@@ -586,11 +586,12 @@ bytebuf ReplayController::GetTextureData(ResourceId tex, const Subresource &sub)
 }
 
 rdcpair<ResultDetails, rdcarray<uint32_t>> ReplayController::RenderTransparentOverdrawCounter(
-    ResourceId target, const rdcarray<uint32_t> &eventIds)
+    ResourceId target, const rdcarray<uint32_t> &eventIds, bool honorDepth,
+    TransparentOverdrawCounterDetails &details)
 {
   CHECK_REPLAY_THREAD();
   RENDERDOC_PROFILEFUNCTION();
-  return m_pDevice->RenderTransparentOverdrawCounter(target, eventIds);
+  return m_pDevice->RenderTransparentOverdrawCounter(target, eventIds, honorDepth, details);
 }
 
 ResultDetails ReplayController::SaveTexture(const TextureSave &saveData, const rdcstr &path)

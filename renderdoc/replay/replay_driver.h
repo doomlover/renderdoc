@@ -241,8 +241,11 @@ public:
                                    uint32_t eventId, const rdcarray<uint32_t> &passEvents) = 0;
 
   virtual rdcpair<ResultDetails, rdcarray<uint32_t>> RenderTransparentOverdrawCounter(
-      ResourceId target, const rdcarray<uint32_t> &eventIds)
+      ResourceId target, const rdcarray<uint32_t> &eventIds, bool honorDepth,
+      TransparentOverdrawCounterDetails &details)
   {
+    details = {};
+    details.honorDepthRequested = honorDepth;
     RDResult res(ResultCode::APIUnsupported,
                  "Transparent overdraw counter is unsupported on this replay driver");
     return {res, rdcarray<uint32_t>()};

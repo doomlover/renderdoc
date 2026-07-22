@@ -83,6 +83,14 @@ typedef void *(RENDERDOC_CC *pRENDERDOC_AllocArrayMem)(uint64_t sz);
 #include "shader_types.h"
 #include "structured_data.h"
 
+struct TransparentOverdrawCounterDetails
+{
+  bool honorDepthRequested = false;
+  uint32_t honoredEvents = 0;
+  uint32_t fallbackEvents = 0;
+  rdcarray<rdcpair<rdcstr, uint32_t>> fallbackReasons;
+};
+
 DOCUMENT(R"(Create a :class:`WindowingData` for no backing window, it will be headless.
 
 :param int width: The initial width for this virtual window.
@@ -1099,7 +1107,8 @@ an explicit list of draw events.
 :rtype: Tuple[ResultDetails, List[int]]
 )");
   virtual rdcpair<ResultDetails, rdcarray<uint32_t>> RenderTransparentOverdrawCounter(
-      ResourceId target, const rdcarray<uint32_t> &eventIds) = 0;
+      ResourceId target, const rdcarray<uint32_t> &eventIds, bool honorDepth,
+      TransparentOverdrawCounterDetails &details) = 0;
 
   DOCUMENT(R"(Retrieve the generated data from one of the geometry processing shader stages.
 
